@@ -382,33 +382,26 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   }
 }
 
-/// 「更多」的悬浮磁贴菜单：没有面板也没有遮罩，每个入口是一块方形
-/// 「图标 + 文字」磁贴，排在**以按钮为圆心**的四分之一圆弧上（正下方
-/// 到左下方）——每块磁贴到按钮（手指刚点的位置）距离相同，展开时沿
-/// 各自半径从按钮射出、收起时缩回圆心，一眼可见出自这个按钮。弧线
-/// 不进入左上方，避免压住顶栏的其他图标；入口多时加大半径防止重叠。
-/// 展开期间按钮原位变成 ×（旋转交叉淡入），点它或点空白处收起——
-/// 在哪儿打开就在哪儿关闭
+/// 「更多」菜单：没有面板也没有遮罩，每个入口是一个圆形图标按钮，名称
+/// 在其左侧；所有圆按钮与「更多」按钮同一竖轴，紧贴按钮向下排列，展开
+/// 时沿竖轴依次从按钮滑出、收起时缩回。按钮与名称都是白底轻投影，压在
+/// 任何内容上都清晰。展开期间「更多」原位变成 ×，点它或点空白处收起
 class _TileMenuRoute extends PopupRoute<HomeToolbarItem> {
   _TileMenuRoute({required this.anchorRect, required this.items});
 
   final Rect anchorRect;
   final List<HomeToolbarItem> items;
 
-  static const _tileSize = 68.0;
-  static const _minGap = 8.0; // 相邻磁贴中心距至少 _tileSize + _minGap
-  static const _minRadius = 140.0;
-  // 弧线起止角（屏幕坐标，0 为正右、顺时针）：正下方 → 左下
-  static const _startAngle = 90 * pi / 180;
-  static const _endAngle = 150 * pi / 180;
-  static const _stagger = 0.1;
+  static const _buttonSize = 44.0;
+  static const _spacing = 10.0; // 相邻圆按钮的间距
+  static const _stagger = 0.12; // 每项相对上一项的起始延迟（占总时长）
 
   @override
   Duration get transitionDuration =>
-      Duration(milliseconds: 220 + 25 * (items.length - 1));
+      Duration(milliseconds: 180 + 20 * (items.length - 1));
 
   @override
-  Duration get reverseTransitionDuration => const Duration(milliseconds: 140);
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 120);
 
   @override
   bool get barrierDismissible => true;
@@ -419,37 +412,13 @@ class _TileMenuRoute extends PopupRoute<HomeToolbarItem> {
   @override
   Color? get barrierColor => null;
 
-  /// 弧线布局：半径与起始角互相依赖——相邻磁贴不重叠决定半径（弦长
-  /// 2R·sin(步进/2) ≥ 边长 + 间距），磁贴不越出屏幕右缘决定起始角
-  /// （按钮贴着右缘，正下方那块会出界，被钳回后与邻块重叠）。迭代
-  /// 几次即收敛；返回 (半径, 起始角)
-  (double, double) _layout(double maxCenterX) {
-    var start = _startAngle;
-    var radius = _minRadius;
-    for (var k = 0; k < 4; k++) {
-      if (items.length > 1) {
-        final step = (_endAngle - start) / (items.length - 1);
-        radius =
-            max(_minRadius, (_tileSize + _minGap) / (2 * sin(step / 2)));
-      }
-      final c = ((maxCenterX - anchorRect.center.dx) / radius).clamp(-1.0, 1.0);
-      start = max(_startAngle, acos(c));
-    }
-    return (radius, start);
-  }
-
-  double _angle(int i, double start) => items.length < 2
-      ? (start + _endAngle) / 2
-      : start + (_endAngle - start) * i / (items.length - 1);
-
   @override
   Widget buildPage(BuildContext context, Animation<double> animation,
       Animation<double> secondaryAnimation) {
-    final screen = MediaQuery.sizeOf(context);
+    final screenWidth = MediaQuery.sizeOf(context).width;
     final center = anchorRect.center;
-    final (radius, start) = _layout(screen.width - 8 - _tileSize / 2);
     final n = items.length;
-    // 每块磁贴自身的动画时长占比（入口最多 5 个，span ≥ 0.6）
+    // 每项自身的动画时长占比（入口最多 5 个，span ≥ 0.52）
     final span = 1 - _stagger * (n - 1);
     return Stack(
       children: [
@@ -479,18 +448,14 @@ class _TileMenuRoute extends PopupRoute<HomeToolbarItem> {
         ),
         for (var i = 0; i < n; i++)
           Builder(builder: (context) {
-            final target = center +
-                Offset(cos(_angle(i, start)), sin(_angle(i, start))) * radius;
-            // 终点钳制在屏幕内；动画沿「圆心 → 终点」直线进行
-            final end = Offset(
-              target.dx.clamp(8 + _tileSize / 2, screen.width - 8 - _tileSize / 2),
-              target.dy.clamp(8 + _tileSize / 2, screen.height - 8 - _tileSize / 2),
-            );
+            // 第 i 个圆按钮的中心在按钮正下方
+            final dy = anchorRect.height / 2 +
+                4 +
+                _buttonSize / 2 +
+                i * (_buttonSize + _spacing);
             return Positioned(
-              left: end.dx - _tileSize / 2,
-              top: end.dy - _tileSize / 2,
-              width: _tileSize,
-              height: _tileSize,
+              right: screenWidth - center.dx - _buttonSize / 2,
+              top: center.dy + dy - _buttonSize / 2,
               child: AnimatedBuilder(
                 animation: animation,
                 builder: (context, child) {
@@ -505,12 +470,12 @@ class _TileMenuRoute extends PopupRoute<HomeToolbarItem> {
                   return Opacity(
                     opacity: t,
                     child: Transform.translate(
-                      offset: (center - end) * (1 - t),
-                      child: Transform.scale(scale: 0.4 + 0.6 * t, child: child),
+                      offset: Offset(0, -dy * (1 - t)),
+                      child: child,
                     ),
                   );
                 },
-                child: _tile(context, items[i]),
+                child: _entry(context, items[i]),
               ),
             );
           }),
@@ -518,38 +483,54 @@ class _TileMenuRoute extends PopupRoute<HomeToolbarItem> {
     );
   }
 
-  Widget _tile(BuildContext context, HomeToolbarItem item) {
+  /// 一项：名称（左）+ 圆形图标按钮（右），整行可点
+  Widget _entry(BuildContext context, HomeToolbarItem item) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final (icon, label) = kHomeToolbarMeta[item]!;
+    final surface = theme.brightness == Brightness.light
+        ? cs.surfaceContainerLowest
+        : cs.surfaceContainerHighest;
+    final shadow = Colors.black.withValues(alpha: 0.2);
+    void pick() => Navigator.pop(context, item);
     return Semantics(
       button: true,
       label: label,
       excludeSemantics: true,
-      child: Material(
-        color: cs.secondaryContainer,
-        elevation: 2,
-        shadowColor: Colors.black.withValues(alpha: 0.25),
-        borderRadius: BorderRadius.circular(20),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: () => Navigator.pop(context, item),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(icon, size: 26, color: cs.onSecondaryContainer),
-              const SizedBox(height: 6),
-              Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.labelMedium?.copyWith(
-                    color: cs.onSecondaryContainer,
-                    fontWeight: FontWeight.w600),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Material(
+            color: surface,
+            elevation: 2,
+            shadowColor: shadow,
+            borderRadius: BorderRadius.circular(8),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: pick,
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                child: Text(label, style: theme.textTheme.bodyMedium),
               ),
-            ],
+            ),
           ),
-        ),
+          const SizedBox(width: 12),
+          Material(
+            color: surface,
+            elevation: 2,
+            shadowColor: shadow,
+            shape: const CircleBorder(),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: pick,
+              child: SizedBox.square(
+                dimension: _buttonSize,
+                child: Icon(icon, size: 22, color: cs.primary),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
