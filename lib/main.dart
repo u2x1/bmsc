@@ -155,6 +155,18 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   /// 磁贴菜单打开期间隐藏原按钮：菜单层在同一位置画会变成 × 的按钮
   bool _moreOpen = false;
 
+  /// 主页收藏夹多选隐藏状态（由 FavScreen 同步上来驱动顶栏切换）
+  bool _favSelectionMode = false;
+  int _favSelectedCount = 0;
+
+  void _onFavSelectionChanged(bool active, int count) {
+    if (_favSelectionMode == active && _favSelectedCount == count) return;
+    setState(() {
+      _favSelectionMode = active;
+      _favSelectedCount = count;
+    });
+  }
+
   Future<void> _openMoreTiles(List<HomeToolbarItem> items) async {
     final box = _moreButtonKey.currentContext?.findRenderObject() as RenderBox?;
     if (box == null) return;
@@ -315,6 +327,7 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
       valueListenable: SharedPreferencesService.homeToolbar,
       child: FavScreen(
         onInit: (state) => _favScreenState = state,
+        onSelectionChanged: _onFavSelectionChanged,
       ),
       builder: (context, toolbar, body) {
         final iconItems = [
@@ -325,57 +338,90 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
           for (final e in toolbar)
             if (!e.pinned) e.item,
         ];
-        return Scaffold(
-          appBar: AppBar(
-            title: Tooltip(
-              message: '关于',
-              child: Semantics(
-                button: true,
-                label: '关于',
-                child: GestureDetector(
-                  onTap: () => _pushThrottled<Widget>(
-                    MaterialPageRoute<Widget>(
-                        builder: (_) => const AboutScreen()),
-                  ),
-                  child: Row(
-                    children: [
-                      // 顶栏图标较多时标题省略，不溢出
-                      const Flexible(
-                        child: Text("BiliMusic",
-                            maxLines: 1, overflow: TextOverflow.ellipsis),
+        return PopScope(
+          canPop: !_favSelectionMode,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop && _favSelectionMode) {
+              _favScreenState?.exitSelectionMode();
+            }
+          },
+          child: Scaffold(
+            appBar: _favSelectionMode
+                ? AppBar(
+                    leading: IconButton(
+                      icon: const Icon(Icons.close),
+                      tooltip: '退出多选',
+                      onPressed: () => _favScreenState?.exitSelectionMode(),
+                    ),
+                    title: Text('已选 $_favSelectedCount 项'),
+                    actions: [
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: TextButton.icon(
+                          icon: const Icon(Icons.visibility_off_outlined,
+                              size: 18),
+                          label: const Text('隐藏'),
+                          onPressed: _favSelectedCount == 0
+                              ? null
+                              : () => _favScreenState?.hideSelectedFavs(),
+                        ),
                       ),
-                      if (hasNewVersion)
-                        Tooltip(
-                          message: '有新版本',
-                          child: Icon(Icons.arrow_circle_up_outlined,
-                              color: Theme.of(context).colorScheme.error),
+                    ],
+                  )
+                : AppBar(
+                    title: Tooltip(
+                      message: '关于',
+                      child: Semantics(
+                        button: true,
+                        label: '关于',
+                        child: GestureDetector(
+                          onTap: () => _pushThrottled<Widget>(
+                            MaterialPageRoute<Widget>(
+                                builder: (_) => const AboutScreen()),
+                          ),
+                          child: Row(
+                            children: [
+                              // 顶栏图标较多时标题省略，不溢出
+                              const Flexible(
+                                child: Text("BiliMusic",
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis),
+                              ),
+                              if (hasNewVersion)
+                                Tooltip(
+                                  message: '有新版本',
+                                  child: Icon(Icons.arrow_circle_up_outlined,
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .error),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    actions: [
+                      for (final item in iconItems)
+                        IconButton(
+                          tooltip: kHomeToolbarMeta[item]!.$2,
+                          icon: Icon(kHomeToolbarMeta[item]!.$1),
+                          onPressed: () => _openToolbarItem(item),
+                        ),
+                      // 「更多」：放进菜单的入口以悬浮磁贴弹出（_TileMenuRoute），
+                      // 顺序同用户设置。全部入口都放到顶栏时不显示
+                      if (menuItems.isNotEmpty)
+                        IconButton(
+                          key: _moreButtonKey,
+                          tooltip: '更多',
+                          icon: Opacity(
+                              opacity: _moreOpen ? 0 : 1,
+                              child: const Icon(Icons.apps)),
+                          onPressed: () => _openMoreTiles(menuItems),
                         ),
                     ],
                   ),
-                ),
-              ),
-            ),
-            actions: [
-              for (final item in iconItems)
-                IconButton(
-                  tooltip: kHomeToolbarMeta[item]!.$2,
-                  icon: Icon(kHomeToolbarMeta[item]!.$1),
-                  onPressed: () => _openToolbarItem(item),
-                ),
-              // 「更多」：放进菜单的入口以悬浮磁贴弹出（_TileMenuRoute），
-              // 顺序同用户设置。全部入口都放到顶栏时不显示
-              if (menuItems.isNotEmpty)
-                IconButton(
-                  key: _moreButtonKey,
-                  tooltip: '更多',
-                  icon: Opacity(
-                      opacity: _moreOpen ? 0 : 1,
-                      child: const Icon(Icons.apps)),
-                  onPressed: () => _openMoreTiles(menuItems),
-                ),
-            ],
+            body: body,
           ),
-          body: body,
         );
       },
     );

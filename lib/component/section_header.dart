@@ -13,6 +13,9 @@ class SectionHeader extends StatelessWidget {
   final Widget? trailing;
   final VoidCallback? onTap;
 
+  /// 非 null 时在标题与计数旁显示折叠指示箭头（true 收起 / false 展开）
+  final bool? collapsed;
+
   const SectionHeader({
     super.key,
     required this.icon,
@@ -20,6 +23,7 @@ class SectionHeader extends StatelessWidget {
     this.count,
     this.trailing,
     this.onTap,
+    this.collapsed,
   });
 
   @override
@@ -54,6 +58,19 @@ class SectionHeader extends StatelessWidget {
                     Text(
                       '$count',
                       style: TextStyle(fontSize: 13, color: scheme.secondary),
+                    ),
+                  ],
+                  if (collapsed != null) ...[
+                    const SizedBox(width: 2),
+                    AnimatedRotation(
+                      turns: collapsed! ? -0.25 : 0,
+                      duration: const Duration(milliseconds: 200),
+                      curve: Curves.easeOut,
+                      child: Icon(
+                        Icons.keyboard_arrow_down,
+                        size: 18,
+                        color: scheme.secondary,
+                      ),
                     ),
                   ],
                 ],

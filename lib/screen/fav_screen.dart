@@ -10,6 +10,7 @@ import 'package:bmsc/service/audio_service.dart';
 import 'package:bmsc/service/bilibili_service.dart';
 import 'package:bmsc/service/local_music_service.dart';
 import 'package:bmsc/service/section_habit_service.dart';
+import 'package:bmsc/util/fav_selection.dart';
 import 'package:bmsc/util/string.dart' as str_util;
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:bmsc/component/cover_frame.dart';
@@ -32,7 +33,10 @@ const _favCoverStackStep = 6.0;
 class FavScreen extends StatefulWidget {
   final void Function(FavScreenState state)? onInit;
 
-  const FavScreen({super.key, this.onInit});
+  /// 多选状态变化回调（供主页顶栏切换为批量操作栏）
+  final void Function(bool active, int selectedCount)? onSelectionChanged;
+
+  const FavScreen({super.key, this.onInit, this.onSelectionChanged});
 
   @override
   State<FavScreen> createState() => FavScreenState();
@@ -44,6 +48,151 @@ class FavScreenState extends State<FavScreen> {
   List<Fav> favList = [];
   List<Fav> collectedFavList = [];
   Set<int>? hideFav;
+
+  /// 收藏夹批量隐藏多选状态（跨「我的收藏夹」与「收藏的收藏夹」）
+  bool _selectionMode = false;
+  Set<int> _selectedIds = {};
+
+  /// 主页「我的收藏夹」「收藏的收藏夹」折叠状态（持久化，点击分区标题行切换）
+  bool _mineCollapsed = false;
+  bool _collectedCollapsed = false;
+
+  static const _prefMineCollapsed = 'fav_section_mine_collapsed';
+  static const _prefCollectedCollapsed = 'fav_section_collected_collapsed';
+
+  Future<void> _loadCollapsedStates() async {
+    final prefs = await SharedPreferencesService.instance;
+    if (!mounted) return;
+    setState(() {
+      _mineCollapsed = prefs.getBool(_prefMineCollapsed) ?? false;
+      _collectedCollapsed = prefs.getBool(_prefCollectedCollapsed) ?? false;
+    });
+  }
+
+  Future<void> _toggleSectionCollapsed(bool isOwned) async {
+    final next = isOwned ? !_mineCollapsed : !_collectedCollapsed;
+    setState(() {
+      if (isOwned) {
+        _mineCollapsed = next;
+      } else {
+        _collectedCollapsed = next;
+      }
+    });
+    final prefs = await SharedPreferencesService.instance;
+    await prefs.setBool(
+      isOwned ? _prefMineCollapsed : _prefCollectedCollapsed,
+      next,
+    );
+  }
+
+  bool get isSelectionMode => _selectionMode;
+  int get selectedCount => _selectedIds.length;
+
+  void _notifySelectionChanged() {
+    widget.onSelectionChanged?.call(_selectionMode, _selectedIds.length);
+  }
+
+  /// 进入多选模式并预选指定收藏夹；若已在多选模式则切换其选中态
+  void _enterSelectionMode(int initialId) {
+    setState(() {
+      if (_selectionMode) {
+        _selectedIds = toggleFavSelection(_selectedIds, initialId);
+      } else {
+        _selectionMode = true;
+        _selectedIds = {initialId};
+      }
+    });
+    _notifySelectionChanged();
+  }
+
+  void _toggleSelection(int id) {
+    setState(() {
+      _selectedIds = toggleFavSelection(_selectedIds, id);
+    });
+    _notifySelectionChanged();
+  }
+
+  void _toggleSelectAllInSection(List<Fav> favs) {
+    final visibleIds = _visibleFavs(favs).map((f) => f.id);
+    setState(() {
+      _selectedIds = toggleSelectAllFavs(_selectedIds, visibleIds);
+    });
+    _notifySelectionChanged();
+  }
+
+  /// 退出多选模式（由顶栏关闭按钮、系统返回键或退出登录触发）
+  void exitSelectionMode() {
+    if (!_selectionMode && _selectedIds.isEmpty) return;
+    setState(() {
+      _selectionMode = false;
+      _selectedIds = {};
+    });
+    _notifySelectionChanged();
+  }
+
+  /// 刷新列表后裁剪已不可见的旧选中项
+  void _pruneSelection() {
+    if (!_selectionMode) return;
+    final visibleIds = [
+      ..._visibleFavs(favList).map((f) => f.id),
+      ..._visibleFavs(collectedFavList).map((f) => f.id),
+    ];
+    final pruned = pruneFavSelection(_selectedIds, visibleIds);
+    if (pruned.length != _selectedIds.length) {
+      _selectedIds = pruned;
+      _notifySelectionChanged();
+    }
+  }
+
+  /// 批量隐藏已选中的收藏夹（支持撤销）
+  Future<void> hideSelectedFavs() async {
+    if (_selectedIds.isEmpty) return;
+    final current = hideFav ?? <int>{};
+    final result = applyBatchHide(current, _selectedIds);
+    if (result.newlyHidden.isEmpty) {
+      exitSelectionMode();
+      return;
+    }
+    hideFav = result.nextHidden;
+    final success = await SharedPreferencesService.saveFavHideList(hideFav!);
+    if (!mounted) return;
+    if (success) {
+      final count = result.newlyHidden.length;
+      final newlyHidden = result.newlyHidden;
+      setState(() {
+        _selectionMode = false;
+        _selectedIds = {};
+      });
+      _notifySelectionChanged();
+      final messenger = ScaffoldMessenger.of(context);
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('已隐藏 $count 个收藏夹'),
+          persist: false,
+          action: SnackBarAction(
+            label: '撤销',
+            onPressed: () async {
+              final reverted = revertBatchHide(hideFav ?? <int>{}, newlyHidden);
+              final ok =
+                  await SharedPreferencesService.saveFavHideList(reverted);
+              if (ok && mounted) {
+                setState(() => hideFav = reverted);
+              }
+            },
+          ),
+        ),
+      );
+    } else {
+      hideFav = revertBatchHide(hideFav!, result.newlyHidden);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('隐藏失败')),
+      );
+    }
+  }
+
+  List<Fav> _visibleFavs(List<Fav> favs) =>
+      favs.where((f) => hideFav == null || !hideFav!.contains(f.id)).toList();
 
   /// 运行中登录态失效（如收藏操作触发 -101）时刷新到过期视图
   BilibiliService? _bs;
@@ -87,6 +236,7 @@ class FavScreenState extends State<FavScreen> {
   void initState() {
     super.initState();
     _reloadSectionToggles();
+    _loadCollapsedStates();
     widget.onInit?.call(this);
     // 播放页收藏/取消收藏后本地库会 bump favListVersion，
     // 此处重读本地缓存使主页收藏夹计数与封面即时更新
@@ -98,9 +248,11 @@ class FavScreenState extends State<FavScreen> {
       _bs = x;
       _sessionExpiredListener = () {
         if (!mounted) return;
+        final nextSignedIn = _isSignedIn(x);
         setState(() {
-          signedin = _isSignedIn(x);
+          signedin = nextSignedIn;
         });
+        if (!nextSignedIn) exitSelectionMode();
       };
       x.sessionExpired.addListener(_sessionExpiredListener!);
       setState(() {
@@ -163,11 +315,14 @@ class FavScreenState extends State<FavScreen> {
     _reloadSectionToggles();
     final x = await BilibiliService.instance;
     if (!mounted) return;
+    final nextSignedIn = _isSignedIn(x);
     setState(() {
-      signedin = _isSignedIn(x);
+      signedin = nextSignedIn;
     });
-    if (signedin) {
+    if (nextSignedIn) {
       loadFavorites(local: true);
+    } else {
+      exitSelectionMode();
     }
   }
 
@@ -186,6 +341,7 @@ class FavScreenState extends State<FavScreen> {
         setState(() {
           favList = cachedFavs;
           collectedFavList = cachedCollectedFavs;
+          _pruneSelection();
         });
         _loadFavCovers();
       } else {
@@ -225,6 +381,7 @@ class FavScreenState extends State<FavScreen> {
             // 避免列表被清空
             favList = ret ?? favList;
             collectedFavList = collectedRet ?? collectedFavList;
+            _pruneSelection();
           });
           _loadFavCovers();
 
@@ -752,9 +909,15 @@ class FavScreenState extends State<FavScreen> {
             icon: Icons.folder_outlined,
             title: '我的收藏夹',
             count: favList.isEmpty ? null : _visibleCount(favList),
-            trailing: _buildFavActions(),
+            collapsed: _mineCollapsed,
+            onTap: () => _toggleSectionCollapsed(true),
+            trailing: _selectionMode
+                ? _buildSectionSelectAllButton(favList)
+                : _buildFavActions(),
           ),
-          sliver: _buildFavSectionBody(favList, true),
+          sliver: _mineCollapsed
+              ? const SliverToBoxAdapter(child: SizedBox())
+              : _buildFavSectionBody(favList, true),
         );
       },
     );
@@ -769,17 +932,25 @@ class FavScreenState extends State<FavScreen> {
         if (!snapshot.hasData || !snapshot.data!) {
           return const SliverToBoxAdapter(child: SizedBox());
         }
+        final visibleCollectedCount = _visibleCount(collectedFavList);
         return SliverMainAxisGroup(
           slivers: [
-            if (collectedFavList.isNotEmpty) ...[
+            if (visibleCollectedCount > 0) ...[
               const SliverToBoxAdapter(child: SectionDivider()),
               SliverStickyHeader(
                 header: SectionHeader(
                   icon: Icons.star_outline,
                   title: '收藏的收藏夹',
-                  count: _visibleCount(collectedFavList),
+                  count: visibleCollectedCount,
+                  collapsed: _collectedCollapsed,
+                  onTap: () => _toggleSectionCollapsed(false),
+                  trailing: _selectionMode
+                      ? _buildSectionSelectAllButton(collectedFavList)
+                      : null,
                 ),
-                sliver: _buildFavSectionBody(collectedFavList, false),
+                sliver: _collectedCollapsed
+                    ? const SliverToBoxAdapter(child: SizedBox())
+                    : _buildFavSectionBody(collectedFavList, false),
               ),
             ],
           ],
@@ -816,8 +987,7 @@ class FavScreenState extends State<FavScreen> {
         ),
       );
     }
-    final visible =
-        favs.where((f) => hideFav == null || !hideFav!.contains(f.id)).toList();
+    final visible = _visibleFavs(favs);
     return _buildFavGrid(visible, isOwned);
   }
 
@@ -872,6 +1042,24 @@ class FavScreenState extends State<FavScreen> {
           sliver: const SliverToBoxAdapter(child: SectionDivider()),
         );
       },
+    );
+  }
+
+  /// 多选模式下分区标题行尾部的「全选 / 取消全选」按钮。
+  Widget? _buildSectionSelectAllButton(List<Fav> favs) {
+    final visible = _visibleFavs(favs);
+    if (visible.isEmpty) return null;
+    final allSelected =
+        isAllFavsSelected(_selectedIds, visible.map((f) => f.id));
+    return TextButton(
+      style: TextButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        minimumSize: const Size(0, 32),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      onPressed: () => _toggleSelectAllInSection(favs),
+      child: Text(allSelected ? '取消全选' : '全选'),
     );
   }
 
@@ -933,29 +1121,32 @@ class FavScreenState extends State<FavScreen> {
   Widget _buildFavCell(Fav fav, bool isOwned) {
     final scheme = Theme.of(context).colorScheme;
     final covers = favCovers[fav.id] ?? const <String>[];
+    final selected = _selectionMode && _selectedIds.contains(fav.id);
     return InkWell(
       borderRadius: BorderRadius.circular(8),
-      onTap: () {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (context) => FavDetailScreen(
-              fav: fav,
-              isCollected: !isOwned,
-              // 板块归因：详情页内的播放记到所属主页板块（习惯学习）
-              homeSection:
-                  isOwned ? kHomeSectionMine : kHomeSectionCollected,
-            ),
-          ),
-        );
-      },
-      onLongPress: () => _showFavActions(fav, isOwned),
+      onTap: _selectionMode
+          ? () => _toggleSelection(fav.id)
+          : () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (context) => FavDetailScreen(
+                    fav: fav,
+                    isCollected: !isOwned,
+                    // 板块归因：详情页内的播放记到所属主页板块（习惯学习）
+                    homeSection:
+                        isOwned ? kHomeSectionMine : kHomeSectionCollected,
+                  ),
+                ),
+              );
+            },
+      onLongPress: () => _enterSelectionMode(fav.id),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // 封面堆叠：三张 16:9 卡片按固定步长向 ↗ 错位；
           // 各层自带圆角描边投影（见 _buildFavCover）
-          _buildFavCover(covers, scheme),
+          _buildFavCover(covers, scheme, selected: selected),
           const SizedBox(height: 4),
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -982,16 +1173,17 @@ class FavScreenState extends State<FavScreen> {
                 ),
               ),
               // 操作入口放在文字元信息旁（语义对象是收藏夹而非封面图），
-              // 不再遮挡封面；长按格子亦可触发同样菜单
-              InkWell(
-                customBorder: const CircleBorder(),
-                onTap: () => _showFavActions(fav, isOwned),
-                child: Padding(
-                  padding: const EdgeInsets.all(2),
-                  child:
-                      Icon(Icons.more_vert, size: 16, color: scheme.secondary),
+              // 不再遮挡封面；多选模式下隐藏以避免与点击选中冲突
+              if (!_selectionMode)
+                InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: () => _showFavActions(fav, isOwned),
+                  child: Padding(
+                    padding: const EdgeInsets.all(2),
+                    child: Icon(Icons.more_vert,
+                        size: 16, color: scheme.secondary),
+                  ),
                 ),
-              ),
             ],
           ),
         ],
@@ -1005,7 +1197,30 @@ class FavScreenState extends State<FavScreen> {
   /// 不足 3 张封面时用纯色卡片垫底，保持「一叠」的形态。
   /// 无缓存时整体回退文件夹图标占位。
   ///（封面图为 B 站 CDN 16:9 裁剪 320×180，适配 3x 视网膜）
-  Widget _buildFavCover(List<String> covers, ColorScheme scheme) {
+  Widget _buildFavCover(List<String> covers, ColorScheme scheme,
+      {bool selected = false}) {
+    final selectionOverlay = _selectionMode
+        ? Positioned.fill(
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              curve: Curves.easeOut,
+              alignment: Alignment.center,
+              color: selected
+                  ? scheme.primary.withValues(alpha: 0.35)
+                  : Colors.black.withValues(alpha: 0.22),
+              child: Icon(
+                selected
+                    ? Icons.check_circle
+                    : Icons.radio_button_unchecked,
+                color: selected
+                    ? Colors.white
+                    : Colors.white.withValues(alpha: 0.85),
+                size: 26,
+              ),
+            ),
+          )
+        : null;
+
     final placeholder = Container(
       color: scheme.primaryContainer,
       child: Icon(Icons.folder_outlined, color: scheme.primary, size: 32),
@@ -1013,7 +1228,15 @@ class FavScreenState extends State<FavScreen> {
     if (covers.isEmpty) {
       return AspectRatio(
         aspectRatio: 16 / 9,
-        child: CoverFrame(child: placeholder),
+        child: CoverFrame(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              placeholder,
+              if (selectionOverlay != null) selectionOverlay,
+            ],
+          ),
+        ),
       );
     }
 
@@ -1022,7 +1245,9 @@ class FavScreenState extends State<FavScreen> {
     //（均为 (1-a)·I），但省去每层的 ColorFiltered saveLayer。
     // 每层带描边；只有主体带投影（投影落在背层上即可分出层次），
     // 每个收藏夹只画一个模糊阴影，网格滚动时开销最小
-    Widget layer(int? i, double scrim, double shadow) => CoverFrame(
+    Widget layer(int? i, double scrim, double shadow,
+            {bool showSelection = false}) =>
+        CoverFrame(
           shadow: shadow,
           child: Stack(
             fit: StackFit.expand,
@@ -1033,6 +1258,7 @@ class FavScreenState extends State<FavScreen> {
                   : Container(color: scheme.primaryContainer),
               if (scrim > 0)
                 Container(color: Colors.black.withValues(alpha: scrim)),
+              if (showSelection && selectionOverlay != null) selectionOverlay,
             ],
           ),
         );
@@ -1071,7 +1297,7 @@ class FavScreenState extends State<FavScreen> {
                 bottom: 0,
                 width: cardW,
                 height: cardH,
-                child: layer(0, 0, 1),
+                child: layer(0, 0, 1, showSelection: true),
               ),
             ],
           ),
@@ -1179,6 +1405,14 @@ class FavScreenState extends State<FavScreen> {
                   }
                   hideFav!.remove(fav.id);
                 }
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.checklist),
+              title: const Text('批量隐藏'),
+              onTap: () {
+                Navigator.pop(context);
+                _enterSelectionMode(fav.id);
               },
             ),
           ],
