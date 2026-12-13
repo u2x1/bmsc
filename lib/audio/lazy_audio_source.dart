@@ -35,6 +35,12 @@ class LazyAudioSource extends StreamAudioSource {
 
   /// 建连后等待响应头的超时
   static const responseHeaderTimeout = Duration(seconds: 12);
+
+  /// 响应体分块停滞超时：CDN TCP 半开/无数据流时 HttpClientResponse 不会
+  /// 主动报错，若不中止，播放器重试请求只会一直挂在 _requests 中直到
+  /// Source error（#28）
+  @visibleForTesting
+  static Duration stallTimeout = const Duration(seconds: 15);
   final Future<File> localFile;
   int _progress = 0;
   final bool isLocal;
@@ -113,6 +119,9 @@ class LazyAudioSource extends StreamAudioSource {
   StreamSubscription<List<int>>? _subscription;
   HttpClient? _httpClient;
   IOSink? _sink;
+  Timer? _stallTimer;
+  /// 首块落地后就绪：收到新的代理请求时立即尝试派发，不必干等下一块 CDN 数据
+  void Function()? _drainPendingRequests;
   /// 当前这次下载的落盘进度；跟随读取的响应流据此从 .part 读数据
   _DownloadTail? _tail;
 
@@ -238,20 +247,25 @@ class LazyAudioSource extends StreamAudioSource {
   Future<void> cancelDownload() async {
     if (!_downloading) return;
     _downloading = false;
+    _stallTimer?.cancel();
+    _stallTimer = null;
+    _drainPendingRequests = null;
     final subscription = _subscription;
     _subscription = null;
-    try {
-      await subscription?.cancel();
-    } catch (_) {}
-    try {
-      await _sink?.flush();
-      await _sink?.close();
-    } catch (_) {}
-    _sink = null;
+    // 先强关底层 socket 解除可能卡住的读流，再设超时上限取消订阅/关文件，
+    // 避免停滞连接阻塞切换音质与恢复流程
     try {
       _httpClient?.close(force: true);
     } catch (_) {}
     _httpClient = null;
+    try {
+      await subscription?.cancel().timeout(const Duration(seconds: 2));
+    } catch (_) {}
+    try {
+      await _sink?.flush().timeout(const Duration(seconds: 2));
+      await _sink?.close().timeout(const Duration(seconds: 2));
+    } catch (_) {}
+    _sink = null;
     for (final req in _requests) {
       req.fail(Exception('download cancelled'));
     }
@@ -444,7 +458,7 @@ class LazyAudioSource extends StreamAudioSource {
       for (final c in retryCandidates) {
         if (c.url == uri) continue;
         httpRequest = await _getUrl(httpClient, c.url, headers: headers);
-        response = await httpRequest.close();
+        response = await httpRequest.close().timeout(responseHeaderTimeout);
         if (response.statusCode == 200 || response.statusCode == 206) {
           retried = c.url;
           uri = c.url;
@@ -457,7 +471,7 @@ class LazyAudioSource extends StreamAudioSource {
         // 所有候选取不到 200：最后一次响应留给下方统一报错
         uri = retryCandidates.first.url;
         httpRequest = await _getUrl(httpClient, uri, headers: headers);
-        response = await httpRequest.close();
+        response = await httpRequest.close().timeout(responseHeaderTimeout);
         if (response.statusCode != 200 && response.statusCode != 206) {
           await response.drain<void>();
         }
@@ -569,14 +583,22 @@ class LazyAudioSource extends StreamAudioSource {
       return real;
     }
 
+    var failed = false;
     Future<void> failDownload(Object error, StackTrace stackTrace) async {
+      if (failed) return;
+      failed = true;
+      _stallTimer?.cancel();
+      _stallTimer = null;
+      _drainPendingRequests = null;
       try {
-        await _sink?.flush();
-        await _sink?.close();
+        await _sink?.flush().timeout(const Duration(seconds: 2));
+        await _sink?.close().timeout(const Duration(seconds: 2));
       } catch (_) {}
       _sink = null;
       _subscription = null;
-      httpClient.close();
+      try {
+        httpClient.close(force: true);
+      } catch (_) {}
       if (identical(_httpClient, httpClient)) _httpClient = null;
       try {
         final part = await _partialCacheFile;
@@ -598,12 +620,145 @@ class LazyAudioSource extends StreamAudioSource {
       }
     }
 
+    void resetStallTimer() {
+      _stallTimer?.cancel();
+      if (!_downloading || failed) return;
+      _stallTimer = Timer(stallTimeout, () {
+        if (!_downloading || failed) return;
+        final error = TimeoutException(
+            'download stalled: no data for ${stallTimeout.inSeconds}s');
+        _logger.warning('[$bvid:$cid] $error');
+        final sub = _subscription;
+        _subscription = null;
+        // 先调用 failDownload 同步置位 failed=true，避免强关 socket 触发
+        // onError 的 HttpException 抢先覆盖真实的 TimeoutException
+        unawaited(failDownload(error, StackTrace.current));
+        try {
+          httpClient.close(force: true);
+        } catch (_) {}
+        unawaited(sub
+            ?.cancel()
+            .timeout(const Duration(seconds: 2))
+            .catchError((_) {}));
+      });
+    }
+
+    void drainPendingRequests() {
+      if (_requests.isEmpty || failed) return;
+      final readyRequests = _requests
+          .where((request) =>
+              !originSupportsRangeRequests ||
+              request.start == null ||
+              (request.start!) < _progress)
+          .toList();
+      // Process any requests that start within the cache.
+      for (var request in readyRequests) {
+        _requests.remove(request);
+        int? start, end;
+        if (originSupportsRangeRequests) {
+          start = request.start;
+          end = request.end;
+        } else {
+          // If the origin doesn't support range requests, the proxy should also
+          // ignore range requests and instead serve a complete 200 response
+          // which the client (AV or exo player) should know how to deal with.
+        }
+        final effectiveStart = start ?? 0;
+        // 直播流模式：始终向文件尾流式输出，但响应头不携带长度/偏移，
+        // 客户端（AVPlayer）按无界直播流处理；
+        // 渐进式模式：对外宣告的长度可能被截断（见 advertisedLengthCapBytes），
+        // 数据服务范围同步钳制在宣告长度内（宣告范围内的数据随下载按序到达）。
+        final advertised = advertisedSourceLength();
+        var effectiveEnd =
+            _serveAsLiveStream ? sourceLength : (end ?? advertised);
+        if (!_serveAsLiveStream &&
+            effectiveEnd != null &&
+            advertised != null &&
+            effectiveEnd > advertised) {
+          effectiveEnd = advertised;
+        }
+        // 未下载到的部分不再缓冲在内存（原 ReplaySubject 会把整段数据
+        // 留在内存直到音频源销毁：每首播过的歌常驻一个文件大小，每次
+        // 拖动再叠加一份，数小时的合集视频可达数百 MB 被系统杀进程）
+        final responseStream =
+            effectiveEnd != null && effectiveEnd <= _progress
+                ? getEffectiveCacheFile().openRead(effectiveStart, effectiveEnd)
+                : _followDownload(
+                    tail, getEffectiveCacheFile, effectiveStart, effectiveEnd);
+        if (_serveAsLiveStream) {
+          request.complete(StreamAudioResponse(
+            rangeRequestsSupported: false,
+            sourceLength: null,
+            contentLength: null,
+            offset: null,
+            contentType: mimeType,
+            stream: responseStream,
+          ));
+        } else {
+          request.complete(StreamAudioResponse(
+            rangeRequestsSupported: originSupportsRangeRequests,
+            sourceLength: start != null ? advertised : null,
+            contentLength:
+                effectiveEnd != null ? effectiveEnd - effectiveStart : null,
+            offset: start,
+            contentType: mimeType,
+            stream: responseStream,
+          ));
+        }
+      }
+      final notReadyRequests = _requests
+          .where((request) =>
+              originSupportsRangeRequests &&
+              request.start != null &&
+              (request.start!) >= _progress)
+          .toList();
+      // Process any requests that start beyond the cache.
+      // 注：此处如实宣告真实 sourceLength（不做截断）——截断宣告后 AVPlayer
+      // 视资源为 N MB，只有拖动越过宣告边界时才可能产生这类请求，此时
+      // 如实服务才是正确行为。
+      for (var request in notReadyRequests) {
+        _requests.remove(request);
+        final start = request.start!;
+        final end = request.end ?? sourceLength;
+        final rangeClient = HttpClient()..connectionTimeout = connectTimeout;
+
+        final rangeRequest = _HttpRangeRequest(start, end);
+        _getUrl(rangeClient, uri, headers: {
+          if (headers != null) ...headers,
+          HttpHeaders.rangeHeader: rangeRequest.header,
+        }).then((httpRequest) async {
+          final rangeResponse =
+              await httpRequest.close().timeout(responseHeaderTimeout);
+          if (rangeResponse.statusCode != 206) {
+            rangeClient.close(force: true);
+            throw Exception('HTTP Status Error: ${rangeResponse.statusCode}');
+          }
+          request.complete(StreamAudioResponse(
+            rangeRequestsSupported: originSupportsRangeRequests,
+            sourceLength: sourceLength,
+            contentLength: end != null ? end - start : null,
+            offset: start,
+            contentType: mimeType,
+            stream: rangeResponse,
+          ));
+        }, onError: (dynamic e, StackTrace? stackTrace) {
+          rangeClient.close(force: true);
+          request.fail(e, stackTrace);
+        }).onError((Object e, StackTrace st) {
+          rangeClient.close(force: true);
+          request.fail(e, st);
+        });
+      }
+    }
+
     subscription = _subscription = response.listen((data) async {
       // 逐块串行：处理期间暂停 HTTP 流，本块写盘并 flush 后才接收下一块
       //（含 onDone）。跟随读取的响应据此保证读到的都是已落盘数据，
       // 下载完成时 .part 也已完整。
+      _stallTimer?.cancel();
       subscription.pause();
       try {
+        if (failed || !_downloading) return;
         if (_progress == 0) {
           // 首个数据块：内容魔数最权威，总是覆盖响应头/URL 推断（CDN 可能
           // 把 fMP4 错标为 audio/mpeg，AVPlayer 会用 MP3 解析器扫全文件，
@@ -621,8 +776,10 @@ class LazyAudioSource extends StreamAudioSource {
         probeMoovPosition(data);
         sink.add(data);
         await sink.flush();
+        if (failed || !_downloading) return;
         _progress += data.length;
         tail.advance(_progress);
+        _drainPendingRequests ??= drainPendingRequests;
         final newPercentProgress = (sourceLength == null)
             ? 0
             : (sourceLength == 0)
@@ -630,113 +787,19 @@ class LazyAudioSource extends StreamAudioSource {
                 // CDN 实发可能多于 Content-Length：钳制防进度超 100%
                 : min(100, 100 * _progress ~/ sourceLength);
         updateProgress(newPercentProgress);
-        if (_requests.isEmpty) return;
-        final readyRequests = _requests
-            .where((request) =>
-                !originSupportsRangeRequests ||
-                request.start == null ||
-                (request.start!) < _progress)
-            .toList();
-        // Process any requests that start within the cache.
-        for (var request in readyRequests) {
-          _requests.remove(request);
-          int? start, end;
-          if (originSupportsRangeRequests) {
-            start = request.start;
-            end = request.end;
-          } else {
-            // If the origin doesn't support range requests, the proxy should also
-            // ignore range requests and instead serve a complete 200 response
-            // which the client (AV or exo player) should know how to deal with.
-          }
-          final effectiveStart = start ?? 0;
-          // 直播流模式：始终向文件尾流式输出，但响应头不携带长度/偏移，
-          // 客户端（AVPlayer）按无界直播流处理；
-          // 渐进式模式：对外宣告的长度可能被截断（见 advertisedLengthCapBytes），
-          // 数据服务范围同步钳制在宣告长度内（宣告范围内的数据随下载按序到达）。
-          final advertised = advertisedSourceLength();
-          var effectiveEnd =
-              _serveAsLiveStream ? sourceLength : (end ?? advertised);
-          if (!_serveAsLiveStream &&
-              effectiveEnd != null &&
-              advertised != null &&
-              effectiveEnd > advertised) {
-            effectiveEnd = advertised;
-          }
-          // 未下载到的部分不再缓冲在内存（原 ReplaySubject 会把整段数据
-          // 留在内存直到音频源销毁：每首播过的歌常驻一个文件大小，每次
-          // 拖动再叠加一份，数小时的合集视频可达数百 MB 被系统杀进程）
-          final responseStream =
-              effectiveEnd != null && effectiveEnd <= _progress
-                  ? getEffectiveCacheFile().openRead(effectiveStart, effectiveEnd)
-                  : _followDownload(
-                      tail, getEffectiveCacheFile, effectiveStart, effectiveEnd);
-          if (_serveAsLiveStream) {
-            request.complete(StreamAudioResponse(
-              rangeRequestsSupported: false,
-              sourceLength: null,
-              contentLength: null,
-              offset: null,
-              contentType: mimeType,
-              stream: responseStream,
-            ));
-          } else {
-            request.complete(StreamAudioResponse(
-              rangeRequestsSupported: originSupportsRangeRequests,
-              sourceLength: start != null ? advertised : null,
-              contentLength:
-                  effectiveEnd != null ? effectiveEnd - effectiveStart : null,
-              offset: start,
-              contentType: mimeType,
-              stream: responseStream,
-            ));
-          }
-        }
+        drainPendingRequests();
       } finally {
         // 中途抛错必须恢复订阅，否则订阅永久 pause、下载停摆
         subscription.resume();
-      }
-      final notReadyRequests = _requests
-          .where((request) =>
-              originSupportsRangeRequests &&
-              request.start != null &&
-              (request.start!) >= _progress)
-          .toList();
-      // Process any requests that start beyond the cache.
-      // 注：此处如实宣告真实 sourceLength（不做截断）——截断宣告后 AVPlayer
-      // 视资源为 N MB，只有拖动越过宣告边界时才可能产生这类请求，此时
-      // 如实服务才是正确行为。
-      for (var request in notReadyRequests) {
-        _requests.remove(request);
-        final start = request.start!;
-        final end = request.end ?? sourceLength;
-        final httpClient = HttpClient()..connectionTimeout = connectTimeout;
-
-        final rangeRequest = _HttpRangeRequest(start, end);
-        _getUrl(httpClient, uri, headers: {
-          if (headers != null) ...headers,
-          HttpHeaders.rangeHeader: rangeRequest.header,
-        }).then((httpRequest) async {
-          final response = await httpRequest.close();
-          if (response.statusCode != 206) {
-            httpClient.close();
-            throw Exception('HTTP Status Error: ${response.statusCode}');
-          }
-          request.complete(StreamAudioResponse(
-            rangeRequestsSupported: originSupportsRangeRequests,
-            sourceLength: sourceLength,
-            contentLength: end != null ? end - start : null,
-            offset: start,
-            contentType: mimeType,
-            stream: response,
-          ));
-        }, onError: (dynamic e, StackTrace? stackTrace) {
-          request.fail(e, stackTrace);
-        }).onError((Object e, StackTrace st) {
-          request.fail(e, st);
-        });
+        if (_downloading && !failed) {
+          resetStallTimer();
+        }
       }
     }, onDone: () async {
+      _stallTimer?.cancel();
+      _stallTimer = null;
+      _drainPendingRequests = null;
+      if (failed || !_downloading) return;
       // 某些 CDN 会以正常 EOF 结束一个短于 Content-Length 的响应。
       // 这种 .part 绝不能提升为正式缓存，否则后续播放只会反复读取坏文件。
       if (sourceLength != null && _progress < sourceLength) {
@@ -825,6 +888,7 @@ class LazyAudioSource extends StreamAudioSource {
     }, onError: (Object e, StackTrace stackTrace) async {
       await failDownload(e, stackTrace);
     }, cancelOnError: true);
+    resetStallTimer();
     return response;
   }
 
@@ -897,6 +961,9 @@ class LazyAudioSource extends StreamAudioSource {
         }
         return Future<HttpClientResponse>.error(error as Object, stackTrace);
       });
+    } else if (_drainPendingRequests != null) {
+      // 下载已拿到首块：立即可从 .part 跟随服务或走 range，不必苦等下一块 CDN 数据
+      _drainPendingRequests!();
     }
     // 响应流均为单订阅：播放器断开（切歌/拖动）即取消，跟随读取随之
     // 停止。下载失败的复位（_response = null、失败挂起请求）由

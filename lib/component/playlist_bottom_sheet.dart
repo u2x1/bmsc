@@ -477,16 +477,11 @@ class _PlaylistBottomSheetState extends State<PlaylistBottomSheet> {
         }
         _switching = true;
         try {
-          // 持互斥定位：防在途解析/预解析的插入删除使目标索引错位；
-          // 快照下标在等锁期间也可能已漂移，锁内按实例身份现查
+          // 持互斥按实例身份定位，经带超时且兼容 idle 态的 seekToSource 跳转；
+          // 播放不 await player.play()，避免把 _switching 锁死到整曲结束（#28）
           final target = playlist[index];
-          await service.mutatePlaylist(() async {
-            final i = service.playlist.children.indexOf(target);
-            if (i >= 0) {
-              await service.player.seek(Duration.zero, index: i);
-            }
-          });
-          await service.player.play();
+          await service.seekToSource(target);
+          unawaited(service.play());
         } finally {
           _switching = false;
         }

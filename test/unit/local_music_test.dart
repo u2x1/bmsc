@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:bmsc/model/local_track.dart';
 import 'package:bmsc/model/playlist_data.dart';
 import 'package:bmsc/util/local_file_names.dart';
@@ -34,6 +36,75 @@ void main() {
       expect(coverExtensionForMime('image/png'), '.png');
       expect(coverExtensionForMime('image/webp'), '.webp');
       expect(coverExtensionForMime('unknown'), '.img');
+    });
+
+    test('clampUtf8 不切破多字节中文或 emoji', () {
+      expect(clampUtf8('你好世界', 6), '你好');
+      expect(clampUtf8('你好世界', 7), '你好');
+      expect(clampUtf8('🎵abc', 5), '🎵a');
+      expect(clampUtf8('abc', 10), 'abc');
+    });
+
+    test('resolveTrackExportMetadata 单 P 用视频标题、多 P 用分 P 标题与视频专辑名', () {
+      final single = resolveTrackExportMetadata(
+        partTitle: '1.mp4',
+        bvidTitle: '晴天 - 周杰伦',
+        artist: 'UP主A',
+        isMultiPart: false,
+      );
+      expect(single.title, '晴天 - 周杰伦');
+      expect(single.artist, 'UP主A');
+      expect(single.album, isNull);
+
+      final multi = resolveTrackExportMetadata(
+        partTitle: '01 晴天',
+        bvidTitle: '叶惠美全专',
+        artist: 'UP主A',
+        isMultiPart: true,
+      );
+      expect(multi.title, '01 晴天');
+      expect(multi.artist, 'UP主A');
+      expect(multi.album, '叶惠美全专');
+    });
+
+    test('buildDownloadFileName 保留歌名与歌手、清理非法字符并限制 UTF-8 字节长度（#29）', () {
+      expect(
+        buildDownloadFileName(
+          title: '晴天',
+          artist: '周杰伦',
+          bvid: 'BV1xx',
+          cid: 123,
+        ),
+        '晴天 - 周杰伦.m4a',
+      );
+      expect(
+        buildDownloadFileName(
+          title: 'A/B:C*?',
+          artist: 'UP|主',
+          bvid: 'BV1xx',
+          cid: 123,
+        ),
+        'A_B_C__ - UP_主.m4a',
+      );
+      expect(
+        buildDownloadFileName(
+          title: '',
+          artist: '',
+          bvid: 'BV1xx',
+          cid: 123,
+        ),
+        'BV1xx-123.m4a',
+      );
+      // 极长中文标题 + 追加 (cid).m4a.temp 后仍低于 ext4/FUSE 255 字节上限
+      final longName = buildDownloadFileName(
+        title: '这是一首标题非常非常长' * 12,
+        artist: '很长的歌手名',
+        bvid: 'BV1xx411c7mD',
+        cid: 44245060669,
+      );
+      expect(longName, endsWith(' - 很长的歌手名.m4a'));
+      final withCidTemp = '${appendCidToFileName(longName, 44245060669)}.temp';
+      expect(utf8.encode(withCidTemp).length, lessThanOrEqualTo(255));
     });
   });
 

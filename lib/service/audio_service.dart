@@ -211,6 +211,44 @@ class AudioService {
   StreamSubscription<AudioInterruptionEvent>? _interruptionEventSubscription;
   bool _playInterrupted = false;
   bool _hijacking = false;
+  String? _mutationLockOwner;
+  DateTime? _mutationLockSince;
+
+  void _setLockOwner(String owner) {
+    _mutationLockOwner = owner;
+    _mutationLockSince = DateTime.now();
+  }
+
+  void _clearLockOwner() {
+    _mutationLockOwner = null;
+    _mutationLockSince = null;
+  }
+
+  /// 带超时的 seek：just_audio 0.10.6 Android 在 seek 目标触发 onPlayerError
+  /// 或随后 dispose 时不会结算 seekResult，无超时的 await player.seek()
+  /// 会把 _hijacking/_swapping 永久锁死（#28）。
+  Future<bool> _safeSeek(
+    Duration position, {
+    int? index,
+    Duration timeout = const Duration(seconds: 5),
+    String context = 'seek',
+  }) async {
+    try {
+      await player.seek(position, index: index).timeout(timeout);
+      return true;
+    } catch (e) {
+      _logger.warning('$context failed/timeout: $e');
+      return false;
+    }
+  }
+
+  /// 发起播放而不等待其 Future：just_audio 的 `player.play()` 在暂停、
+  /// 停止或播完前不会完成，绝不能在互斥锁内 await（#28）。
+  void _startPlayback() {
+    unawaited(player.play().catchError((Object e) {
+      _logger.warning('player.play failed: $e');
+    }));
+  }
 
   /// 播放请求代号：每个「点歌」入口开始时自增。入口内的解析/查库可能
   /// 耗时数秒（慢网络），期间用户又点了别的曲目时，先发后至的旧请求
@@ -406,6 +444,9 @@ class AudioService {
 
     _hijacking = true;
     _swapping = true;
+    _setLockOwner('switchCurrentTrackQuality');
+    var switched = false;
+    var shouldResume = false;
     try {
       await SharedPreferencesService.setAudioQuality(qualityId);
 
@@ -460,14 +501,10 @@ class AudioService {
         });
         final insertIdx = _indexOfInPlaylist(newSource);
         if (insertIdx != null) {
-          try {
-            await player
-                .seek(position, index: insertIdx)
-                .timeout(const Duration(seconds: 5));
-          } catch (e) {
-            _logger.warning('quality switch seek failed: $e');
-          }
-          if (wasPlaying) await player.play();
+          await _safeSeek(position,
+              index: insertIdx, context: 'quality switch seek');
+          switched = true;
+          shouldResume = wasPlaying;
         } else {
           _logger.warning('quality switch: new source vanished from playlist');
         }
@@ -484,13 +521,18 @@ class AudioService {
         });
         final newIdx = _indexOfInPlaylist(newSource);
         if (newIdx != null) {
-          await player.seek(position, index: newIdx);
+          await _seekToIndex(newIdx, position: position);
+          switched = true;
+          shouldResume = wasPlaying;
         }
-        if (wasPlaying) await player.play();
       }
     } finally {
       _hijacking = false;
       _swapping = false;
+      _clearLockOwner();
+    }
+    if (switched && shouldResume) {
+      _startPlayback();
     }
     _logger.info('Switched quality to $qualityId for $bvid:$cid');
     return true;
@@ -813,7 +855,7 @@ class AudioService {
   }
 
   void _scheduleSourceRecovery(int index, LazyAudioSource source,
-      {bool immediate = false}) {
+      {bool immediate = false, bool forcePlay = false}) {
     final task = _sourceRecoveryPolicy.schedule(source);
     if (task == null) return;
     _logger.warning(
@@ -822,15 +864,17 @@ class AudioService {
     Timer(immediate ? Duration.zero : task.delay, () {
       if (!_sourceRecoveryPolicy.consume(task)) return;
       void retryIfNeeded() {
-        // 锁冲突或装源失败时旧源仍在队列中；原生端不一定再发一次错误，
-        // 必须自行安排下一次退避，而不是消耗次数后永久停留。
+        // 锁冲突或装源失败时旧源仍在队列中且仍为当前项；原生端不一定再发
+        // 一次错误，必须自行安排下一次退避，而不是消耗次数后永久停留。
         if (_sourceRecoveryPolicy.isCurrent(task) &&
-            _indexOfInPlaylist(source) != null) {
-          _scheduleSourceRecovery(index, source);
+            _indexOfInPlaylist(source) != null &&
+            identical(player.sequenceState.currentSource, source)) {
+          _scheduleSourceRecovery(index, source, forcePlay: forcePlay);
         }
       }
 
-      unawaited(_reloadCurrentSource(index, source, recoveryTask: task)
+      unawaited(_reloadCurrentSource(index, source,
+              recoveryTask: task, forcePlay: forcePlay)
           .then((_) => retryIfNeeded())
           .catchError((Object e, StackTrace stackTrace) {
         _logger.warning('source recovery failed: $e\n$stackTrace');
@@ -843,24 +887,37 @@ class AudioService {
       _reloadCurrentSource(index, source, watchdog: true);
 
   /// 用全新实例替换当前源（新实例 = 新原生播放器 item = 全新资源加载，
-  /// 旧 item 的错误/卡死状态随之丢弃）。操作顺序与 _replaceCurrentDummy
-  /// 一致：先插到当前项后面 → 显式跳 → 再删旧项，规避 removeItem(当前项)
-  /// 自动推进竞态。旧源进行中的下载先取消，避免与新源写同一 .part。
+  /// 旧 item 的错误/卡死状态随之丢弃）。旧源进行中的下载先取消，避免与
+  /// 新源写同一 .part。
   Future<void> _reloadCurrentSource(int index, AudioSource source,
-      {bool watchdog = false, AudioRecoveryTask? recoveryTask}) async {
+      {bool watchdog = false,
+      AudioRecoveryTask? recoveryTask,
+      bool forcePlay = false}) async {
     if (source is! LazyAudioSource) return;
     if (recoveryTask != null &&
         !_sourceRecoveryPolicy.isCurrent(recoveryTask)) {
       return;
     }
     final operation = watchdog ? 'watchdog' : 'source recovery';
-    // 与解析/换源/其他看门狗执行互斥，避免并发 playlist 变更：
-    // 先取锁后 await——此前先 await（cancelDownload/localFile）再置位，
-    // 窗口期内解析/换源可正常取锁，看门狗 await 返回后复核只查源身份
-    // 不查锁，双方并发 insertAll/removeAt 会把 playlist 改坏
-    if (_hijacking || _swapping) return;
+    // 与解析/换源/其他看门狗执行互斥，避免并发 playlist 变更。
+    // 锁被短暂占用（如预解析正在改队列）时等锁而非立刻返回，避免空烧
+    // 恢复次数（#28）。
+    if (_hijacking || _swapping) {
+      if (!await _waitMutationFree(timeout: const Duration(seconds: 5))) {
+        _logger.warning(
+            '$operation: lock busy ($_mutationLockOwner), defer index=$index');
+        return;
+      }
+    }
+    if (recoveryTask != null &&
+        !_sourceRecoveryPolicy.isCurrent(recoveryTask)) {
+      return;
+    }
     _hijacking = true;
     _swapping = true;
+    _setLockOwner(operation);
+    var reloaded = false;
+    var shouldPlay = forcePlay;
     try {
       final tag = source.tag;
       if (tag is! MediaItem) return;
@@ -869,7 +926,7 @@ class AudioService {
       final cid = extras?['cid'];
       if (bvid == null || cid == null) return;
       final position = player.position;
-      final wasPlaying = player.playing;
+      shouldPlay = forcePlay || player.playing;
       await source.cancelDownload();
       final file = await source.localFile;
       // 复核时效性：cancelDownload 的 await 窗口内用户可能已切歌/队列
@@ -906,30 +963,46 @@ class AudioService {
         _sourceRecoveryPolicy.inheritAttempt(source, fresh);
       }
       try {
-        _playlistShuffleOrder.anchorAfter(curIdx);
-        await doAndSavePlaylist(() async {
-          await playlist.insertAll(curIdx + 1, [fresh]);
-        });
-        // 同 swap：不能用固定 index+1（推进会导致 seek 落到下一P
-        // ——下一P继承本P进度），一律 identical 定位。
-        final insertIdx = _indexOfInPlaylist(fresh);
-        if (insertIdx != null) {
-          try {
-            await player
-                .seek(position, index: insertIdx)
-                .timeout(const Duration(seconds: 5));
-          } catch (e) {
-            _logger.warning('$operation seek failed: $e');
+        if (Platform.isIOS) {
+          // iOS 安全顺序（同 _replaceCurrentDummy）：先插 → 显式跳 → 再删，
+          // 规避 removeItem(当前项) 自动推进竞态。
+          _playlistShuffleOrder.anchorAfter(curIdx);
+          await doAndSavePlaylist(() async {
+            await playlist.insertAll(curIdx + 1, [fresh]);
+          });
+          // 同 swap：不能用固定 index+1（推进会导致 seek 落到下一P
+          // ——下一P继承本P进度），一律 identical 定位。
+          final insertIdx = _indexOfInPlaylist(fresh);
+          if (insertIdx != null) {
+            await _safeSeek(position,
+                index: insertIdx, context: '$operation seek');
+            reloaded = true;
+          } else {
+            _logger.warning('$operation: fresh source vanished from playlist');
           }
-          if (wasPlaying) await player.play();
+          await doAndSavePlaylist(() async {
+            final oldIdx = _indexOfInPlaylist(source);
+            if (oldIdx != null) await playlist.removeAt(oldIdx);
+          });
         } else {
-          _logger.warning('$operation: fresh source vanished from playlist');
+          // Android：Source error 后播放器已退回 idle，先完成插删再以最终
+          // 索引重新挂载/定位，避免异步激活期间删除旧项导致索引错位，并确保
+          // idle 态能真正重建原生 ExoPlayer。
+          _playlistShuffleOrder.anchorAfter(curIdx);
+          await doAndSavePlaylist(() async {
+            await playlist.insertAll(curIdx + 1, [fresh]);
+            final oldIdx = _indexOfInPlaylist(source);
+            if (oldIdx != null) await playlist.removeAt(oldIdx);
+          });
+          final newIdx = _indexOfInPlaylist(fresh);
+          if (newIdx != null) {
+            await _seekToIndex(newIdx, position: position);
+            reloaded = true;
+          } else {
+            _logger.warning('$operation: fresh source vanished from playlist');
+          }
         }
-        await doAndSavePlaylist(() async {
-          final oldIdx = _indexOfInPlaylist(source);
-          if (oldIdx != null) await playlist.removeAt(oldIdx);
-        });
-        if (recoveryTask != null) {
+        if (recoveryTask != null && reloaded) {
           _armSourceRecoveryResetIfNeeded(fresh);
         }
       } catch (e) {
@@ -938,6 +1011,10 @@ class AudioService {
     } finally {
       _hijacking = false;
       _swapping = false;
+      _clearLockOwner();
+    }
+    if (reloaded && shouldPlay) {
+      _startPlayback();
     }
   }
 
@@ -959,25 +1036,28 @@ class AudioService {
     });
   }
 
-  /// 播放按钮在自动恢复次数耗尽后也走换源重载，而不是对失败的
-  /// MediaSource 裸调 play（原生端不会因此重建资源）。
+  /// 播放按钮在自动恢复次数耗尽或处于报错 idle 态时走换源重载，而不是对
+  /// 失败的 MediaSource 裸调 play（原生端不会因此重建资源）。
   Future<void> play() async {
     final index = player.currentIndex;
     final source = player.sequenceState.currentSource;
     if (source is LazyAudioSource && _sourceRecoveryPolicy.isPending(source)) {
       return;
     }
-    if (Platform.isAndroid &&
+    final needsReload = Platform.isAndroid &&
         index != null &&
         source is LazyAudioSource &&
         !source.isLocal &&
-        _sourceRecoveryPolicy.attemptsFor(source) >=
-            AudioRecoveryPolicy.maxAttempts) {
+        (_sourceRecoveryPolicy.attemptsFor(source) >=
+                AudioRecoveryPolicy.maxAttempts ||
+            (player.processingState == ProcessingState.idle &&
+                player.playbackEvent.errorCode != null));
+    if (needsReload) {
       _sourceRecoveryPolicy.reset(source);
-      _scheduleSourceRecovery(index, source, immediate: true);
+      _scheduleSourceRecovery(index, source, immediate: true, forcePlay: true);
       return;
     }
-    await player.play();
+    _startPlayback();
   }
 
   void _startCloudHistoryReporting() async {
@@ -1274,6 +1354,8 @@ class AudioService {
       }
       _swapping = true;
       _hijacking = true;
+      _setLockOwner('swapToCachedFile');
+      var swapped = false;
       try {
         if (Platform.isIOS) {
           // iOS 安全顺序（同 _replaceCurrentDummy）：先插 → 显式跳 → 再删，
@@ -1288,14 +1370,9 @@ class AudioService {
           });
           final insertIdx = _indexOfInPlaylist(cachedSource);
           if (insertIdx != null) {
-            try {
-              await player
-                  .seek(position, index: insertIdx)
-                  .timeout(const Duration(seconds: 5));
-            } catch (e) {
-              _logger.warning('swap seek to cached source failed: $e');
-            }
-            if (wasPlaying) await player.play();
+            await _safeSeek(position,
+                index: insertIdx, context: 'swap seek to cached source');
+            swapped = true;
           } else {
             _logger.warning('swap: cached source vanished from playlist');
           }
@@ -1312,13 +1389,17 @@ class AudioService {
           });
           final newIdx = _indexOfInPlaylist(cachedSource);
           if (newIdx != null) {
-            await player.seek(position, index: newIdx);
+            await _seekToIndex(newIdx, position: position);
+            swapped = true;
           }
-          if (wasPlaying) await player.play();
         }
       } finally {
         _hijacking = false;
         _swapping = false;
+        _clearLockOwner();
+      }
+      if (swapped && wasPlaying) {
+        _startPlayback();
       }
     }).catchError((_) {
       // 下载失败/中断/被取消：不做替换，直播流自然结束；
@@ -1415,7 +1496,11 @@ class AudioService {
     final deadline = DateTime.now().add(timeout);
     while (_hijacking || _swapping) {
       if (DateTime.now().isAfter(deadline)) {
-        _logger.warning('wait for playlist mutation lock timed out');
+        final heldFor = _mutationLockSince == null
+            ? '?'
+            : '${DateTime.now().difference(_mutationLockSince!).inSeconds}s';
+        _logger.warning(
+            'wait for playlist mutation lock timed out (owner=$_mutationLockOwner, held=$heldFor)');
         return false;
       }
       await Future.delayed(const Duration(milliseconds: 100));
@@ -1439,29 +1524,33 @@ class AudioService {
   }
 
   Future<void> _doResolveDummy(IndexedAudioSource dummy) async {
-    // 锁空闲时同步取锁：索引事件链式触发（解析自身 seek 产生的）在下一次
-    // 事件循环前必然看到旗标已置位，级联保护不依赖 await 时序。锁被持有
-    //（换源/切音质/看门狗）时改拒绝为等待——拒绝会让 dummy 播满 60s
-    // 静音后才等下次索引事件重试。
+    if (_indexOfInPlaylist(dummy) == null) return;
+    // 网络/数据库解析放到互斥锁之外：背景预解析慢网络时不得占住锁、
+    // 阻塞用户点歌或源错误恢复（同 dummy 实例已由 _resolvingDummies 去重）。
+    final srcs = await _fetchRealSourcesForDummy(dummy)
+        .timeout(const Duration(seconds: 25), onTimeout: () {
+      _logger.warning('resolve dummy fetch timed out: ${dummy.tag.id}');
+      return const <IndexedAudioSource>[];
+    });
+    // fetch 的 await 窗口内 dummy 可能已被移除（用户删歌/清空/换队列）
+    if (_indexOfInPlaylist(dummy) == null) return;
+    if (srcs.isEmpty) {
+      // 不自动跳歌：seekToNext 会再次触发索引事件 → 又失败又跳，网络
+      // 异常时表现为「一路跳歌」。仅在 dummy 已是当前项时暂停，等用户
+      // 手动重试或切歌。
+      if (identical(player.sequenceState.currentSource, dummy) &&
+          player.playing) {
+        await player.pause();
+      }
+      return;
+    }
     if (_hijacking || _swapping) {
       if (!await _waitMutationFree()) return;
     }
     if (_indexOfInPlaylist(dummy) == null) return;
     _hijacking = true;
+    _setLockOwner('resolveDummy:${dummy.tag.id}');
     try {
-      final srcs = await _fetchRealSourcesForDummy(dummy);
-      // fetch 的 await 窗口内 dummy 可能已被移除（用户删歌/清空/换队列）
-      if (_indexOfInPlaylist(dummy) == null) return;
-      if (srcs.isEmpty) {
-        // 不自动跳歌：seekToNext 会再次触发索引事件 → 又失败又跳，网络
-        // 异常时表现为「一路跳歌」。仅在 dummy 已是当前项时暂停，等用户
-        // 手动重试或切歌。
-        if (identical(player.sequenceState.currentSource, dummy) &&
-            player.playing) {
-          await player.pause();
-        }
-        return;
-      }
       // 分 P 也随机：随机模式下打乱分 P 顺序——入口分 P（打乱后首个）
       // 锚定占据 dummy 的随机序槽位（「下一首」不变），其余分 P 散插
       // 进随机序（见 AnchoredShuffleOrder.anchorFirstAfter）；
@@ -1480,6 +1569,7 @@ class AudioService {
       }
     } finally {
       _hijacking = false;
+      _clearLockOwner();
       // 注意：这里不能链式预解析下一首。原实现「解析完成 → 预解析下一首
       // → 其完成又预解析下一首 → …」会把整个队列全部解析（每首一次网络
       // 请求；且大量插入/删除使 sequenceState 反复错位，真机实测 4 秒内
@@ -1628,6 +1718,7 @@ class AudioService {
   Future<void> _removeSourceWhenIdle(IndexedAudioSource source) async {
     if (!await _waitMutationFree()) return;
     _hijacking = true;
+    _setLockOwner('removeSourceWhenIdle');
     try {
       if (identical(player.sequenceState.currentSource, source)) {
         // 等锁期间又被跳回：重新挂起，等下一次索引事件再补删
@@ -1640,6 +1731,7 @@ class AudioService {
       });
     } finally {
       _hijacking = false;
+      _clearLockOwner();
     }
   }
 
@@ -1674,6 +1766,7 @@ class AudioService {
       // seek 落到错误曲目）
       if (!await _waitMutationFree() || _isStalePlay(gen)) return;
       _hijacking = true;
+      _setLockOwner('playByBvid:$bvid');
       try {
         int target = idx;
         if (preferCid != null) {
@@ -1692,10 +1785,33 @@ class AudioService {
         await _seekToIndex(target);
       } finally {
         _hijacking = false;
+        _clearLockOwner();
       }
       if (_isStalePlay(gen)) return;
     }
-    await player.play();
+    _startPlayback();
+  }
+
+  /// 定位到播放列表中的指定源实例（播放列表底部弹窗点击切歌专用）：
+  /// 持互斥按身份现查索引，再经 _seekToIndex（带超时且兼容 idle 态）跳转。
+  Future<bool> seekToSource(IndexedAudioSource target) async {
+    if (!await _waitMutationFree()) {
+      _logger.warning('mutation timeout, aborting seekToSource');
+      return false;
+    }
+    _hijacking = true;
+    _setLockOwner('seekToSource');
+    try {
+      final i = _indexOfInPlaylist(target);
+      if (i == null) return false;
+      await _seekToIndex(i);
+      await SharedPreferencesService.savePlaylist(
+          playlist, player.currentIndex ?? i);
+      return true;
+    } finally {
+      _hijacking = false;
+      _clearLockOwner();
+    }
   }
 
   /// 定位到队列第 [index] 项（播放入口专用）。
@@ -1711,7 +1827,7 @@ class AudioService {
   Future<void> _seekToIndex(int index,
       {Duration position = Duration.zero}) async {
     if (player.processingState != ProcessingState.idle) {
-      await player.seek(position, index: index);
+      await _safeSeek(position, index: index, context: '_seekToIndex');
       return;
     }
     try {
@@ -1757,6 +1873,7 @@ class AudioService {
     // _hijacking 旗标，与在途变更并发执行 clear/addAll 会互相改坏队列
     if (!await _waitMutationFree() || _isStalePlay(gen)) return;
     _hijacking = true;
+    _setLockOwner('playByBvids');
     try {
       await doAndSavePlaylist(() async {
         await playlist.clear();
@@ -1775,13 +1892,15 @@ class AudioService {
           await player.processingStateStream
               .firstWhere((s) => s == ProcessingState.ready)
               .timeout(const Duration(seconds: 5));
-          await player.seek(Duration.zero, index: index);
+          await _safeSeek(Duration.zero,
+              index: index, context: 'playByBvids retry seek');
         } catch (_) {
           // 拉起失败由后续索引事件链自愈
         }
       }
     } finally {
       _hijacking = false;
+      _clearLockOwner();
     }
     // 直接传 dummy 实例（而非索引捕获）：取锁同步进行，与 seek/resync
     // 触发的索引事件经 _resolvingDummies 去重，不会重复解析。
@@ -1789,7 +1908,7 @@ class AudioService {
     if (index < srcs.length) {
       unawaited(_resolveDummySource(srcs[index]));
     }
-    await player.play();
+    _startPlayback();
   }
 
   Future<void> playLocalAudio(String bvid, int cid) async {
@@ -1806,14 +1925,16 @@ class AudioService {
       // 同 playByBvid：定位 seek 与队列变更互斥，防索引错位
       if (!await _waitMutationFree() || _isStalePlay(gen)) return;
       _hijacking = true;
+      _setLockOwner('playLocalAudio:$bvid');
       try {
         await _seekToIndex(idx);
       } finally {
         _hijacking = false;
+        _clearLockOwner();
       }
     }
     if (_isStalePlay(gen)) return;
-    await player.play();
+    _startPlayback();
   }
 
   Future<void> addToPlaylistCachedAudio(String bvid, int cid) async {
@@ -1842,6 +1963,7 @@ class AudioService {
     await player.pause();
     if (!await _waitMutationFree() || _isStalePlay(gen)) return;
     _hijacking = true;
+    _setLockOwner('playLocalTracks');
     try {
       await doAndSavePlaylist(() async {
         await playlist.clear();
@@ -1856,7 +1978,8 @@ class AudioService {
           await player.processingStateStream
               .firstWhere((s) => s == ProcessingState.ready)
               .timeout(const Duration(seconds: 5));
-          await player.seek(Duration.zero, index: index);
+          await _safeSeek(Duration.zero,
+              index: index, context: 'playLocalTracks retry seek');
         } catch (e) {
           // 超时/seek 失败：表现为「点第 N 首播第 1 首」，此前静默无迹
           _logger.warning('playLocalTracks retry seek failed: $e');
@@ -1864,13 +1987,14 @@ class AudioService {
       }
     } finally {
       _hijacking = false;
+      _clearLockOwner();
     }
     if (shuffle) {
       // 播放模式 3 = 列表循环 + 随机（hookEvents 监听自动持久化）
       await player.setLoopMode(LoopMode.all);
       await player.setShuffleModeEnabled(true);
     }
-    await player.play();
+    _startPlayback();
   }
 
   /// 按曲库 id 播放单个本地曲目（「最近在听」/「本地历史」点击续播）。
@@ -1941,11 +2065,13 @@ class AudioService {
       return false;
     }
     _hijacking = true;
+    _setLockOwner('mutatePlaylist');
     try {
       await doAndSavePlaylist(func);
       return true;
     } finally {
       _hijacking = false;
+      _clearLockOwner();
     }
   }
 
@@ -1977,6 +2103,7 @@ class AudioService {
       return null;
     }
     _hijacking = true;
+    _setLockOwner('addUniqueSources');
     try {
       for (var source in sources) {
         if (source.tag is! MediaItem) {
@@ -2020,6 +2147,7 @@ class AudioService {
       }
     } finally {
       _hijacking = false;
+      _clearLockOwner();
     }
     return ret;
   }

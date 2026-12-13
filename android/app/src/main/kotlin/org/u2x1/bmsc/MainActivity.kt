@@ -63,6 +63,18 @@ class MainActivity : AudioServiceActivity() {
           )
           result.success(null)
         }
+        "scanMediaFile" -> {
+          val path = call.argument<String>("path")
+          if (!path.isNullOrEmpty()) {
+            android.media.MediaScannerConnection.scanFile(
+              this,
+              arrayOf(path),
+              null,
+              null,
+            )
+          }
+          result.success(null)
+        }
         else -> result.notImplemented()
       }
     }

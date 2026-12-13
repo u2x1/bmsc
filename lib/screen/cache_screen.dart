@@ -1,9 +1,14 @@
+import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:flutter/rendering.dart';
 import 'package:bmsc/component/playing_card.dart';
 import 'package:bmsc/service/audio_service.dart';
 import 'package:bmsc/service/shared_preferences_service.dart';
+import 'package:bmsc/util/audio_export.dart';
+import 'package:bmsc/util/local_file_names.dart';
 import 'package:bmsc/util/logger.dart';
+import 'package:bmsc/util/mp4_metadata_writer.dart';
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
 import '../component/track_tile.dart';
 import '../database_manager.dart';
 import 'dart:io';
@@ -65,6 +70,13 @@ class _CacheScreenState extends State<CacheScreen> {
     );
     _logger.info('loadCachedFiles: $dbResults');
 
+    final partCountRows = await db.rawQuery(
+      'SELECT bvid, COUNT(*) AS cnt FROM ${DatabaseManager.entityTable} GROUP BY bvid',
+    );
+    final partCounts = <String, int>{
+      for (final r in partCountRows) r['bvid'] as String: (r['cnt'] as int),
+    };
+
     final results = (await Future.wait(dbResults.map((x) async {
       var entity = (await db.query(
         DatabaseManager.entityTable,
@@ -77,14 +89,24 @@ class _CacheScreenState extends State<CacheScreen> {
         return null;
       }
 
+      final bvid = x['bvid'] as String;
+      final isMulti = (partCounts[bvid] ?? 1) > 1;
+      final resolved = resolveTrackExportMetadata(
+        partTitle: (entity['part_title'] ?? '').toString(),
+        bvidTitle: (entity['bvid_title'] ?? '').toString(),
+        artist: (entity['artist'] ?? '').toString(),
+        isMultiPart: isMulti,
+      );
+
       return {
         'filePath': x['filePath'],
         'fileSize': x['fileSize'],
-        'bvid': x['bvid'],
+        'bvid': bvid,
         'cid': x['cid'],
         'createdAt': x['createdAt'],
-        'title': entity['part_title'],
-        'artist': entity['artist'],
+        'title': resolved.title,
+        'artist': resolved.artist,
+        'album': resolved.album,
         'part': entity['part'],
         'bvid_title': entity['bvid_title'],
         'artUri': entity['art_uri'],
@@ -181,6 +203,16 @@ class _CacheScreenState extends State<CacheScreen> {
     });
   }
 
+  bool _hasEmbeddedTitleAndArtist(File file) {
+    try {
+      final meta = readMetadata(file, getImage: false);
+      return (meta.title?.trim().isNotEmpty ?? false) &&
+          (meta.artist?.trim().isNotEmpty ?? false);
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<bool> saveToDownloads(
       Map<String, dynamic> file, String downloadPath) async {
     try {
@@ -194,23 +226,57 @@ class _CacheScreenState extends State<CacheScreen> {
         await downloadDir.create(recursive: true);
       }
 
-      final fileName = '${file['title']} - ${file['artist']}.m4a';
-      final sanitizedFileName =
-          fileName.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_');
-      var targetPath = '${downloadDir.path}/$sanitizedFileName';
-      final target = File(targetPath);
+      final bvid = file['bvid'].toString();
+      final cid = file['cid'] as int;
+      final title = (file['title'] ?? '').toString();
+      final artist = (file['artist'] ?? '').toString();
+      final album = file['album'] as String?;
+      final artUri = file['artUri']?.toString();
+      final info = TrackExportInfo(
+        title: title,
+        artist: artist,
+        album: album,
+        artUri: artUri,
+      );
+
+      final desiredName = buildDownloadFileName(
+        title: title,
+        artist: artist,
+        bvid: bvid,
+        cid: cid,
+      );
+      var targetPath = p.join(downloadDir.path, desiredName);
+      var target = File(targetPath);
       if (await target.exists()) {
-        // 已导出过同一文件：视为成功，不重复复制
-        if (await target.length() == await sourceFile.length()) return true;
-        // 不同文件同名（多 P 分 P 标题相同等）：原实现直接覆盖且计为
-        // 成功，批量导出时前面的文件被悄悄替换掉
-        final dot = sanitizedFileName.lastIndexOf('.');
-        targetPath = '${downloadDir.path}/'
-            '${sanitizedFileName.substring(0, dot)} (${file['cid']})'
-            '${sanitizedFileName.substring(dot)}';
+        if (await hasSameAudioTail(sourceFile, target)) {
+          // 同一音频已导出且已有歌名/歌手标签：直接视为成功；若为旧版无标签
+          // 导出文件，则原地补写标签升级
+          if (_hasEmbeddedTitleAndArtist(target)) return true;
+        } else {
+          // 不同文件同名（多 P 分 P 标题相同等）：追加 (cid) 区分，不覆盖
+          final withCid = appendCidToFileName(desiredName, cid);
+          targetPath = p.join(downloadDir.path, withCid);
+          target = File(targetPath);
+          if (await target.exists()) {
+            if (await hasSameAudioTail(sourceFile, target)) {
+              if (_hasEmbeddedTitleAndArtist(target)) return true;
+            } else {
+              final unique = uniqueFileName(
+                withCid,
+                (name) => File(p.join(downloadDir.path, name)).existsSync(),
+              );
+              targetPath = p.join(downloadDir.path, unique);
+              target = File(targetPath);
+            }
+          }
+        }
       }
 
-      await sourceFile.copy(targetPath);
+      await writeAudioWithMetadata(
+        source: sourceFile,
+        target: target,
+        info: info,
+      );
       return true;
     } catch (e) {
       if (mounted) {
@@ -443,7 +509,7 @@ class _CacheScreenState extends State<CacheScreen> {
                           author: file['artist'],
                           len: fileSize,
                           pic: file['artUri'],
-                          album: file['part'] == 0 ? null : file['bvid_title'],
+                          album: file['album'] as String?,
                           view: DateTime.fromMillisecondsSinceEpoch(
                             file['createdAt'],
                           ).toString().substring(0, 19),

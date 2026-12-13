@@ -16,10 +16,14 @@ void main() {
   late StreamSubscription<HttpRequest> serverSubscription;
   final bytes = List<int>.generate(1024 * 1024, (index) => (index * 7) % 251);
   var failAfterBytes = -1;
+  Completer<void>? stallGate;
+  var stallAfterBytes = -1;
 
   setUp(() async {
-    tempDir = await Directory('/data/tmp/opencode').createTemp('bmsc-follow-');
+    tempDir = await Directory.systemTemp.createTemp('bmsc-follow-');
     failAfterBytes = -1;
+    stallGate = null;
+    stallAfterBytes = -1;
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     serverSubscription = server.listen((request) async {
       final response = request.response;
@@ -33,6 +37,10 @@ void main() {
             // 声明完整长度但提前结束：模拟 CDN 中途断流（issue #22）
             break;
           }
+          if (stallAfterBytes >= 0 && offset >= stallAfterBytes) {
+            // 发送部分字节后保持连接不断开也不再发数据：模拟 TCP 半开停滞（issue #28）
+            await (stallGate ?? Completer<void>()).future;
+          }
           response.add(bytes.sublist(offset, (offset + chunk).clamp(0, bytes.length)));
           await response.flush();
           await Future<void>.delayed(const Duration(milliseconds: 10));
@@ -43,6 +51,9 @@ void main() {
   });
 
   tearDown(() async {
+    if (stallGate != null && !stallGate!.isCompleted) {
+      stallGate!.complete();
+    }
     await serverSubscription.cancel();
     await server.close(force: true);
     if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
@@ -113,5 +124,74 @@ void main() {
     }
     expect(error, isNotNull);
     expect(File('${tempDir.path}/audio.m4a').existsSync(), isFalse);
+  });
+
+  test('CDN 中途静默停滞时看门狗在超时后中止下载并清理 .part（issue #28）', () async {
+    final prevTimeout = LazyAudioSource.stallTimeout;
+    LazyAudioSource.stallTimeout = const Duration(milliseconds: 300);
+    addTearDown(() => LazyAudioSource.stallTimeout = prevTimeout);
+
+    stallAfterBytes = 64 * 1024;
+    stallGate = Completer<void>();
+
+    final s = source();
+    final response = await s.request().timeout(const Duration(seconds: 3));
+    Object? streamError;
+    try {
+      await collect(response.stream).timeout(const Duration(seconds: 3));
+    } on TimeoutException catch (e) {
+      streamError = e;
+    } catch (e) {
+      streamError = e;
+    }
+    expect(streamError, isA<TimeoutException>());
+
+    Object? downloadError;
+    try {
+      await s.downloadComplete.timeout(const Duration(seconds: 3));
+    } catch (e) {
+      downloadError = e;
+    }
+    expect(downloadError, isA<TimeoutException>());
+    expect(File('${tempDir.path}/audio.m4a').existsSync(), isFalse);
+    expect(File('${tempDir.path}/audio.m4a.part').existsSync(), isFalse);
+
+    // 解除服务端停滞后，新源应可完整下载
+    stallAfterBytes = -1;
+    stallGate!.complete();
+    final fresh = source();
+    final freshResp = await fresh.request().timeout(const Duration(seconds: 5));
+    expect(await collect(freshResp.stream), bytes);
+    await fresh.downloadComplete.timeout(const Duration(seconds: 5));
+    expect(File('${tempDir.path}/audio.m4a').readAsBytesSync(), bytes);
+  });
+
+  test('下载停顿期间命中已落盘区间的请求立即响应，不必等待下一块 CDN 数据', () async {
+    stallAfterBytes = 128 * 1024;
+    stallGate = Completer<void>();
+
+    final s = source();
+    final first = await s.request().timeout(const Duration(seconds: 3));
+    final firstSub = first.stream.listen((_) {});
+    addTearDown(firstSub.cancel);
+
+    // 等前 128KB 落盘并进入停顿
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+
+    // 此时 CDN 不再发送任何新块，落在已落盘区间内的请求也应立即可读
+    final sw = Stopwatch()..start();
+    final cachedRange =
+        await s.request(0, 64 * 1024).timeout(const Duration(milliseconds: 500));
+    final data = await collect(cachedRange.stream)
+        .timeout(const Duration(milliseconds: 500));
+    sw.stop();
+
+    expect(data, bytes.sublist(0, 64 * 1024));
+    expect(sw.elapsedMilliseconds, lessThan(500));
+
+    // 放行剩余下载，正常收尾
+    stallAfterBytes = -1;
+    stallGate!.complete();
+    await s.downloadComplete.timeout(const Duration(seconds: 5));
   });
 }
