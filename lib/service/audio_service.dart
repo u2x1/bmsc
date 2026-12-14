@@ -233,8 +233,20 @@ class AudioService {
     Duration timeout = const Duration(seconds: 5),
     String context = 'seek',
   }) async {
+    final sw = Stopwatch()..start();
     try {
-      await player.seek(position, index: index).timeout(timeout);
+      // just_audio 在 loading 态调 seek() 直接静默返回（不抛错也不执行），
+      // 若不等待就当作成功，播放会停留在旧曲目/索引上（点 A 播 B）。
+      while (player.processingState == ProcessingState.loading) {
+        final remaining = timeout - sw.elapsed;
+        if (remaining <= Duration.zero) return false;
+        await player.processingStateStream
+            .firstWhere((s) => s != ProcessingState.loading)
+            .timeout(remaining);
+      }
+      final remaining = timeout - sw.elapsed;
+      if (remaining <= Duration.zero) return false;
+      await player.seek(position, index: index).timeout(remaining);
       return true;
     } catch (e) {
       _logger.warning('$context failed/timeout: $e');
@@ -412,7 +424,11 @@ class AudioService {
         AudioQualityInfo(
           id: uniqueAudios[i].id,
           label: SharedPreferencesService.audioQualityLabels[uniqueAudios[i].id] ??
-              '未知音质 (${uniqueAudios[i].id})',
+              // durl 回退流沿用 playurl 的视频清晰度 id（如 16=流畅 360P），
+              // 不是 DASH 音频档位，不在设置选项表里
+              (uniqueAudios[i].id == 16
+                  ? '流畅 360P'
+                  : '未知音质 (${uniqueAudios[i].id})'),
           sizeBytes: sizes[i],
           isCurrent: uniqueAudios[i].id == currentId,
         ),

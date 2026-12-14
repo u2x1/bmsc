@@ -40,6 +40,17 @@ void main() {
       print('  URL: ${a.baseUrl.substring(0, 60)}...');
     }, skip: !isLive ? 'BMSC_LIVE=1 时启用' : null);
 
+    test('老视频无 dash 仅 durl 时也能解析出可播放流（issue #30）', () async {
+      final audios = await service.getAudio('BV18x41147Dw', 23382877);
+      expect(audios, isNotNull, reason: 'durl 回退解析失败');
+      expect(audios, isNotEmpty);
+      final a = audios!.first;
+      expect(a.baseUrl, isNotEmpty);
+      expect(a.mimeType, anyOf('audio/mp4', 'video/mp4', 'video/x-flv'));
+      print('  durl 流: id=${a.id} mime=${a.mimeType} '
+          'url=${a.baseUrl.substring(0, 60)}...');
+    }, skip: !isLive ? 'BMSC_LIVE=1 时启用' : null);
+
     test('解析失败安全兜底：非法 cid 返回 null 不崩溃', () async {
       final audios = await service.getAudio('BV1GJ411x7h7', 99999999);
       print('  非法 cid 结果: ${audios == null ? 'null（预期）' : '${audios.length} 条'}');

@@ -774,22 +774,71 @@ class BilibiliAPI {
 
   List<Audio>? _parseAudioData(Map<String, dynamic> data, int quality) {
     final dash = data['dash'];
-    if (dash is! Map) {
-      _logger.warning('playurl returned no dash: keys=${data.keys.toList()}');
-      return null;
-    }
-    try {
-      final ordered = _orderAudioByQuality(
-          Dash.fromJson(Map<String, dynamic>.from(dash)), quality);
-      if (ordered.isEmpty) {
+    if (dash is Map) {
+      try {
+        final ordered = _orderAudioByQuality(
+            Dash.fromJson(Map<String, dynamic>.from(dash)), quality);
+        if (ordered.isNotEmpty) return ordered;
         _logger.warning('playurl dash has no audio streams');
-        return null;
+      } catch (e) {
+        _logger.severe('playurl dash parse failed: $e');
       }
-      return ordered;
-    } catch (e) {
-      _logger.severe('playurl dash parse failed: $e');
-      return null;
+    } else {
+      _logger.warning('playurl returned no dash: keys=${data.keys.toList()}');
     }
+    // 部分老视频 / 低清转码视频没有 DASH，只在 durl 里提供渐进式 MP4
+    //（音视频合流，如 BV18x41147Dw）。不支持 durl 会直接解析失败，表现为
+    // 点歌卡住并反复恢复失败（#30）。多分段时仅取首段（完整播放需分段
+    // 拼接，旧视频音乐场景基本为单段）。
+    final durlStreams = _parseDurlStreams(data, quality);
+    if (durlStreams.isNotEmpty) return durlStreams;
+    return null;
+  }
+
+  List<Audio> _parseDurlStreams(Map<String, dynamic> data, int quality) {
+    final durl = data['durl'];
+    if (durl is! List || durl.isEmpty) return const [];
+    final segments = [
+      for (final item in durl)
+        if (item is Map && (item['url']?.toString().isNotEmpty ?? false)) item,
+    ];
+    if (segments.isEmpty) return const [];
+    if (segments.length > 1) {
+      _logger.warning(
+          'playurl durl has ${segments.length} segments, using first only');
+    }
+    final first = segments.first;
+    final qn = data['quality'];
+    final url = first['url'].toString();
+    final rawBackup = first['backup_url'];
+    final backup = <String>[
+      if (rawBackup is List)
+        for (final u in rawBackup)
+          if (u is String && u.isNotEmpty) u,
+    ];
+    final lengthMs = first['length'];
+    final size = first['size'];
+    var bandwidth = 0;
+    if (lengthMs is num && lengthMs > 0 && size is num) {
+      bandwidth = (size * 8 / (lengthMs / 1000)).round();
+    }
+    final isFlv = Uri.tryParse(url)?.path.toLowerCase().endsWith('.flv') ??
+        false;
+    return [
+      Audio(
+        id: qn is int ? qn : quality,
+        baseUrl: url,
+        backupUrl: backup,
+        bandwidth: bandwidth,
+        mimeType: isFlv ? 'video/x-flv' : 'audio/mp4',
+        codecs: '',
+        frameRate: '',
+        sar: '',
+        startWithSap: 1,
+        codecid:
+            data['video_codecid'] is int ? data['video_codecid'] as int : 0,
+      ),
+    ];
   }
 
   /// App 端 playurl（appkey 签名 + access_key，对齐 BiliPai）。
