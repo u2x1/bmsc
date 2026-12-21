@@ -61,11 +61,18 @@ class _DownloadPartsDialogState extends State<DownloadPartsDialog> {
     for (var i = 0; i < entities.length; i++) {
       final task = allTasks['${widget.bvid}-${entities[i].cid}'];
       downloadTasks[i] = task;
-      if (task != null && task.status != DownloadStatus.completed) {
+      if (task != null && task.isActive) {
         downloading++;
-      } else if (task != null &&
-          task.status == DownloadStatus.completed &&
-          !downloaded[i]) {
+      }
+      // 选中的重试任务可能已从其他入口开始或完成，不能把「欲下载」变成删除。
+      if (modified[i] &&
+          !downloaded[i] &&
+          task != null &&
+          (task.isActive || task.status == DownloadStatus.completed)) {
+        modified[i] = false;
+        addCount--;
+      }
+      if (task?.status == DownloadStatus.completed && !downloaded[i]) {
         // Part finished downloading while the dialog is open
         downloaded[i] = true;
         downloadedCount++;
@@ -87,6 +94,7 @@ class _DownloadPartsDialogState extends State<DownloadPartsDialog> {
         es = await DatabaseManager.getEntities(widget.bvid);
         dd = List.filled(es.length, false);
       }
+      if (es.isEmpty) throw Exception('未获取到分集信息，请稍后重试');
 
       // Get downloaded parts
       final downloadParts =
@@ -107,7 +115,7 @@ class _DownloadPartsDialogState extends State<DownloadPartsDialog> {
         final taskId = '${widget.bvid}-${es[i].cid}';
         if (allTasks.containsKey(taskId)) {
           dt[i] = allTasks[taskId];
-          if (dt[i]!.status != DownloadStatus.completed) {
+          if (dt[i]!.isActive) {
             downloadingCount++;
           }
         }
@@ -118,6 +126,11 @@ class _DownloadPartsDialogState extends State<DownloadPartsDialog> {
         isLoading = false;
         loadError = null;
         modified = List.filled(es.length, false);
+        // 单集视频直接确认即可下载。已下载的文件不默认选中，避免误删。
+        if (es.length == 1 && !dd.single && dt.single == null) {
+          modified[0] = true;
+          addCount = 1;
+        }
         entities = es;
         downloaded = dd;
         downloadTasks = dt;
@@ -133,9 +146,7 @@ class _DownloadPartsDialogState extends State<DownloadPartsDialog> {
   }
 
   void _toggleAll(bool include) {
-    bool isDownloading(int i) =>
-        downloadTasks[i] != null &&
-        downloadTasks[i]!.status != DownloadStatus.completed;
+    bool isDownloading(int i) => downloadTasks[i]?.isActive ?? false;
 
     setState(() {
       addCount = 0;
@@ -295,7 +306,8 @@ class _DownloadPartsDialogState extends State<DownloadPartsDialog> {
                       final shouldDownload =
                           downloaded[index] ^ modified[index];
                       final downloadTask = downloadTasks[index];
-                      final isDownloading = downloadTask != null &&
+                      final isDownloading = downloadTask?.isActive ?? false;
+                      final showStatus = downloadTask != null &&
                           downloadTask.status != DownloadStatus.completed;
 
                       return InkWell(
@@ -321,7 +333,7 @@ class _DownloadPartsDialogState extends State<DownloadPartsDialog> {
                               },
                         child: Container(
                           decoration: BoxDecoration(
-                            color: isDownloading
+                            color: showStatus && !modified[index]
                                 ? _getStatusColor(context, downloadTask.status)
                                     .withValues(alpha: 0.3)
                                 : shouldDownload
@@ -369,7 +381,7 @@ class _DownloadPartsDialogState extends State<DownloadPartsDialog> {
                                                 .secondary,
                                           ),
                                         ),
-                                        if (isDownloading) ...[
+                                        if (showStatus) ...[
                                           const SizedBox(width: 8),
                                           Text(
                                             _getStatusText(downloadTask.status),
@@ -395,7 +407,7 @@ class _DownloadPartsDialogState extends State<DownloadPartsDialog> {
                                         ],
                                       ],
                                     ),
-                                    if (isDownloading &&
+                                    if (showStatus &&
                                         downloadTask.status ==
                                             DownloadStatus.downloading)
                                       LinearProgressIndicator(
@@ -426,29 +438,30 @@ class _DownloadPartsDialogState extends State<DownloadPartsDialog> {
           child: const Text('取消'),
         ),
         FilledButton(
-          onPressed: isSaving
-              ? null
-              : () async {
-                  setState(() {
-                    isSaving = true;
-                    isLoading = true;
-                  });
-                  try {
-                    await _download();
-                    if (context.mounted) Navigator.pop(context);
-                  } catch (e) {
-                    _logger.severe('Failed to update download tasks', e);
-                    if (context.mounted) {
+          onPressed:
+              isSaving || isLoading || (addCount == 0 && removeCount == 0)
+                  ? null
+                  : () async {
                       setState(() {
-                        isSaving = false;
-                        isLoading = false;
+                        isSaving = true;
+                        isLoading = true;
                       });
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(content: Text('操作失败: $e')),
-                      );
-                    }
-                  }
-                },
+                      try {
+                        await _download();
+                        if (context.mounted) Navigator.pop(context);
+                      } catch (e) {
+                        _logger.severe('Failed to update download tasks', e);
+                        if (context.mounted) {
+                          setState(() {
+                            isSaving = false;
+                            isLoading = false;
+                          });
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('操作失败: $e')),
+                          );
+                        }
+                      }
+                    },
           child: const Text('确定'),
         ),
       ],

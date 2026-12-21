@@ -85,15 +85,37 @@ void main() {
       expect(plan.totalBytes, 1000); // 不是 1100（历史 bug：进度超 100%）
     });
 
-    test('416：临时文件已完整，直接收尾', () {
+    test('416 且总长与临时文件相符，直接收尾', () {
       final plan = resolveDownloadRangePlan(
         startBytes: 1000,
         statusCode: 416,
-        contentRange: null,
+        contentRange: 'bytes */1000',
         contentLength: null,
       );
       expect(plan.mode, DownloadRangeMode.finalize);
       expect(plan.totalBytes, 1000);
+    });
+
+    test('416 无法确认临时文件完整，重新请求全量', () {
+      for (final range in [null, 'bytes */900', 'bytes */1200']) {
+        final plan = resolveDownloadRangePlan(
+          startBytes: 1000,
+          statusCode: 416,
+          contentRange: range,
+          contentLength: '0',
+        );
+        expect(plan.mode, DownloadRangeMode.restart);
+      }
+    });
+
+    test('206 未提供长度时，未知总长不能参与偏移计算', () {
+      final plan = resolveDownloadRangePlan(
+        startBytes: 100,
+        statusCode: 206,
+        contentRange: null,
+        contentLength: null,
+      );
+      expect(plan.totalBytes, -1);
     });
 
     test('startBytes 为 0 时 416 不视为完成（防御）', () {

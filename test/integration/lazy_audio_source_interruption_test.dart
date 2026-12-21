@@ -4,6 +4,7 @@ library;
 import 'dart:io';
 
 import 'package:bmsc/audio/lazy_audio_source.dart';
+import 'package:bmsc/util/audio_cdn.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -137,7 +138,7 @@ void main() {
   });
 
   test('PCDN 候选排到正规 CDN 之后，同类保持原顺序', () {
-    final ordered = LazyAudioSource.orderCdnCandidates([
+    final ordered = orderCdnCandidates([
       'https://xy1x2x3x4xy.mcdn.bilivideo.cn:8082/v1/resource/a.m4s',
       'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/a.m4s',
       'https://abc.szbdyd.com/upgcxcode/a.m4s',

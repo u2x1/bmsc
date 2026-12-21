@@ -7,9 +7,41 @@ import 'package:bmsc/util/local_file_names.dart';
 import 'package:bmsc/util/logger.dart';
 import 'package:bmsc/util/mp4_metadata_writer.dart';
 import 'package:flutter/services.dart';
+import 'package:path/path.dart' as path;
 
 final _logger = LoggerUtils.getLogger('AudioExport');
 const _mediaChannel = MethodChannel('bmsc/overlay');
+
+/// Android 的 Music 等共享媒体目录只允许创建音频文件（#31）。
+/// 临时文件与目标同目录以支持原子改名，前缀点避免媒体库扫描半成品。
+class AudioExportPaths {
+  final String target;
+  final bool android;
+
+  AudioExportPaths(this.target, {bool? android})
+      : android = android ?? Platform.isAndroid;
+
+  String _temporary(String suffix) => android
+      ? path.join(
+          path.dirname(target), '.bmsc.${path.basename(target)}.$suffix.m4a')
+      : '$target.$suffix';
+
+  String get tagged => _temporary('tagtmp');
+
+  // 旧版 Download 目录中已有的 .temp 可以原地续传。
+  String get partial {
+    final legacy = '$target.temp';
+    return android && !File(legacy).existsSync() ? _temporary('temp') : legacy;
+  }
+
+  Iterable<String> get all => {
+        target,
+        _temporary('temp'),
+        tagged,
+        '$target.temp',
+        '$target.tagtmp',
+      };
+}
 
 /// 曲目导出所需的展示元信息与封面地址。
 class TrackExportInfo {
@@ -105,7 +137,7 @@ Future<void> writeAudioWithMetadata({
     coverBytes: coverBytes,
   );
 
-  final tempOut = File('${target.path}.tagtmp');
+  final tempOut = File(AudioExportPaths(target.path).tagged);
   var tagged = false;
   if (!metadata.isEmpty) {
     try {

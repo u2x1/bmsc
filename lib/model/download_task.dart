@@ -19,6 +19,12 @@ class DownloadTask {
   String? error;
   CancelToken? cancelToken;
 
+  bool get isActive =>
+      status == DownloadStatus.pending || status == DownloadStatus.downloading;
+
+  bool get canResume =>
+      status == DownloadStatus.failed || status == DownloadStatus.paused;
+
   DownloadTask({
     required this.bvid,
     required this.cid,

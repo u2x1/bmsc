@@ -36,6 +36,7 @@ import 'dart:math';
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
 import 'package:bmsc/util/art_cache.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio_platform_interface/just_audio_platform_interface.dart';
@@ -792,6 +793,7 @@ class _PlayerAudioHandler extends BaseAudioHandler
         _justAudioEvent = _justAudioEvent.copyWith(
           processingState: ProcessingStateMessage.idle,
         );
+        _broadcastState();
       });
 
   Duration get currentPosition {
@@ -849,9 +851,16 @@ class _PlayerAudioHandler extends BaseAudioHandler
       _playing = false;
       customEvent.add(_PlayingEvent(false));
     }
+    // audio_service 将单独的 play / pause 分别映射为 MUTE / MEDIA_RECORD。
+    // 部分 Android 系统会丢弃 MUTE，导致通知栏只能暂停（#32）。标准的
+    // PLAY_PAUSE 由 BaseAudioHandler.click 按当前播放状态分派。
+    final control = _playing ? MediaControl.pause : MediaControl.play;
     final controls = [
       if (hasPrevious) MediaControl.skipToPrevious,
-      if (_playing) MediaControl.pause else MediaControl.play,
+      if (defaultTargetPlatform == TargetPlatform.android)
+        control.copyWith(action: MediaAction.playPause)
+      else
+        control,
       if (hasNext) MediaControl.skipToNext,
     ];
     playbackState.add(playbackState.nvalue!.copyWith(

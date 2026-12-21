@@ -9,6 +9,7 @@ import 'package:async/async.dart';
 import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:bmsc/database_manager.dart';
 import 'package:bmsc/service/bilibili_service.dart';
+import 'package:bmsc/util/audio_cdn.dart';
 import 'package:bmsc/util/logger.dart';
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
@@ -153,7 +154,7 @@ class LazyAudioSource extends StreamAudioSource {
       final service = await BilibiliService.instance;
       final audio = await service.getAudio(bvid, cid);
       final first = audio?.firstOrNull;
-      if (first == null || first.baseUrl.isEmpty) {
+      if (first == null) {
         // 不要把空串交给 HttpClient：会抛出无上下文的
         // 「No host specified in URI」，掩盖真实原因（多为 playurl 风控）
         throw Exception('无法解析音频地址：B 站接口未返回可播放流（可能触发风控，请稍后重试）');
@@ -161,26 +162,10 @@ class LazyAudioSource extends StreamAudioSource {
       qualityId = first.id;
       final ordered = orderCdnCandidates(
           [first.baseUrl, ...first.backupUrl].where((u) => u.isNotEmpty));
+      if (ordered.isEmpty) throw Exception('无法解析音频地址：没有有效的 CDN 地址');
       _fallbackUris = ordered.skip(1).toList();
       return ordered.first;
     });
-  }
-
-  /// PCDN（用户侧节点，如 xy*.mcdn.bilivideo.cn:8082、*.szbdyd.com）常
-  /// 连不上或建连后直接断开（#22 日志：Connection closed before full
-  /// header was received），排到 upos 等正规 CDN 之后；同类保持原顺序
-  @visibleForTesting
-  static List<Uri> orderCdnCandidates(Iterable<String> urls) {
-    final uris = <Uri>[];
-    for (final u in urls) {
-      final uri = Uri.tryParse(u);
-      if (uri != null && uri.host.isNotEmpty && !uris.contains(uri)) {
-        uris.add(uri);
-      }
-    }
-    bool isPcdn(Uri u) =>
-        u.host.contains('.mcdn.bilivideo.') || u.host.endsWith('.szbdyd.com');
-    return [...uris.where((u) => !isPcdn(u)), ...uris.where(isPcdn)];
   }
 
   /// 依次尝试候选地址直到拿到响应头；只回退连接层失败（拒绝、重置、
