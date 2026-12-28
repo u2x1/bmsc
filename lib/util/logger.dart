@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 import 'package:logging/logging.dart';
@@ -17,8 +16,7 @@ class LoggerUtils {
   static const int _maxLogs = 6000;
   static const int _trimBatch = 1000;
   static final _logStream = StreamController<LogRecord>.broadcast();
-  static final Queue<LogRecord> _pendingStreamRecords = Queue<LogRecord>();
-  static bool _isDrainingStreamRecords = false;
+  static StreamSubscription<LogRecord>? _recordSubscription;
   static bool _isLoggingEnabled = kDebugMode;
 
   static Future<void> init() async {
@@ -35,11 +33,14 @@ class LoggerUtils {
           Level.ALL;
     }
 
-    Logger.root.onRecord.listen((record) {
+    await _recordSubscription?.cancel();
+    _recordSubscription = Logger.root.onRecord.listen((record) {
       if (!_isLoggingEnabled) return;
       _logs.add(record);
       if (_logs.length > _maxLogs) _logs.removeRange(0, _trimBatch);
-      _enqueueStreamRecord(record);
+      if (!_logStream.isClosed) {
+        _logStream.add(record);
+      }
 
       if (!kDebugMode) {
         return;
@@ -58,31 +59,6 @@ class LoggerUtils {
         }
       });
     });
-  }
-
-  /// Broadcast after the current log call completes. Adding directly inside
-  /// the synchronous root listener can throw if a stream listener logs while
-  /// _logStream is still firing.
-  static void _enqueueStreamRecord(LogRecord record) {
-    _pendingStreamRecords.add(record);
-    if (_isDrainingStreamRecords) return;
-    scheduleMicrotask(_drainStreamRecords);
-  }
-
-  static void _drainStreamRecords() {
-    if (_isDrainingStreamRecords) return;
-    _isDrainingStreamRecords = true;
-    try {
-      while (_pendingStreamRecords.isNotEmpty) {
-        if (_logStream.isClosed) {
-          _pendingStreamRecords.clear();
-          break;
-        }
-        _logStream.add(_pendingStreamRecords.removeFirst());
-      }
-    } finally {
-      _isDrainingStreamRecords = false;
-    }
   }
 
   static Logger getLogger(String module) {
@@ -127,6 +103,8 @@ class LoggerUtils {
   }
 
   static Future<void> dispose() async {
-    _logStream.close();
+    await _recordSubscription?.cancel();
+    _recordSubscription = null;
+    await _logStream.close();
   }
 }

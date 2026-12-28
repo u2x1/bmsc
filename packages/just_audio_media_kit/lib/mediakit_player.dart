@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 import 'package:just_audio_platform_interface/just_audio_platform_interface.dart';
 import 'package:logging/logging.dart';
@@ -44,8 +45,9 @@ class MediaKitPlayer extends AudioPlayerPlatform {
 
   Media? get _currentMedia {
     var medias = _player.state.playlist.medias;
-    if (medias.isEmpty) return null;
-    return medias[_player.state.playlist.index];
+    final index = _player.state.playlist.index;
+    if (medias.isEmpty || index < 0 || index >= medias.length) return null;
+    return medias[index];
   }
 
   MediaKitPlayer(super.id) {
@@ -238,16 +240,24 @@ class MediaKitPlayer extends AudioPlayerPlatform {
 
     final medias = <Media>[];
     _collectMediaKitMedias(request.audioSourceMessage, medias);
-    if (medias.length <= 1 &&
+    if (medias.isEmpty) {
+      _currentIndex = 0;
+      await _player.open(const Playlist([]), play: false);
+      _mediaOpened = true;
+      _processingState = ProcessingStateMessage.ready;
+      _updatePlaybackEvent();
+      if (_loadCompleter?.isCompleted != true) {
+        _loadCompleter?.complete(null);
+      }
+      return LoadResponse(duration: null);
+    }
+    if (medias.length == 1 &&
         request.audioSourceMessage is! ConcatenatingAudioSourceMessage) {
       final playable = medias.first;
       _logger.finest('playable is ${playable.toString()}');
       await _player.open(playable, play: _playing);
     } else {
-      if (medias.isNotEmpty) {
-        _currentIndex =
-            _currentIndex < 0 ? 0 : _currentIndex.clamp(0, medias.length - 1);
-      }
+      _currentIndex = clampPlaylistIndex(_currentIndex, medias.length);
       final playable = Playlist(medias, index: _currentIndex);
       await _player.open(playable, play: _playing);
     }
@@ -348,7 +358,7 @@ class MediaKitPlayer extends AudioPlayerPlatform {
       ConcatenatingInsertAllRequest request) async {
     // _logger.fine('concatenatingInsertAll(${request.toMap()})');
     final currentLength = _player.state.playlist.medias.length;
-    var insertIndex = request.index.clamp(0, currentLength);
+    var insertIndex = clampInsertIndex(request.index, currentLength);
     for (final source in request.children) {
       final medias = <Media>[];
       _collectMediaKitMedias(source, medias);
@@ -356,8 +366,12 @@ class MediaKitPlayer extends AudioPlayerPlatform {
         await _player.add(media);
 
         final length = _player.state.playlist.medias.length;
-        if (length > 1 && insertIndex < length - 1) {
-          await _player.move(length - 1, insertIndex);
+        final move = computeInsertMove(
+          insertIndex: insertIndex,
+          newLength: length,
+        );
+        if (move != null) {
+          await _player.move(move.from, move.to);
         }
         insertIndex++;
       }
@@ -370,10 +384,9 @@ class MediaKitPlayer extends AudioPlayerPlatform {
   Future<ConcatenatingRemoveRangeResponse> concatenatingRemoveRange(
       ConcatenatingRemoveRangeRequest request) async {
     final total = _player.state.playlist.medias.length;
-    final start = request.startIndex.clamp(0, total);
-    final end = request.endIndex.clamp(start, total);
-    for (var i = start; i < end; i++) {
-      await _player.remove(request.startIndex);
+    final range = clampRemoveRange(request.startIndex, request.endIndex, total);
+    for (var i = 0; i < range.count; i++) {
+      await _player.remove(range.start);
     }
 
     return ConcatenatingRemoveRangeResponse();
@@ -409,13 +422,69 @@ class MediaKitPlayer extends AudioPlayerPlatform {
   /// in its own root ConcatenatingAudioSource) into a flat list of [Media].
   void _collectMediaKitMedias(
       AudioSourceMessage audioSource, List<Media> out) {
-    if (audioSource is ConcatenatingAudioSourceMessage) {
-      for (final child in audioSource.children) {
-        _collectMediaKitMedias(child, out);
-      }
-    } else {
-      out.add(_convertAudioSourceIntoMediaKit(audioSource));
+    for (final leaf in flattenAudioSourceMessages(audioSource)) {
+      out.add(_convertAudioSourceIntoMediaKit(leaf));
     }
+  }
+
+  /// Flattens nested [ConcatenatingAudioSourceMessage] nodes into leaf sources.
+  @visibleForTesting
+  static List<AudioSourceMessage> flattenAudioSourceMessages(
+      AudioSourceMessage audioSource) {
+    final out = <AudioSourceMessage>[];
+    void collect(AudioSourceMessage node) {
+      if (node is ConcatenatingAudioSourceMessage) {
+        for (final child in node.children) {
+          collect(child);
+        }
+      } else {
+        out.add(node);
+      }
+    }
+
+    collect(audioSource);
+    return out;
+  }
+
+  /// Clamps a playlist index into `[0, length - 1]`, or `0` when empty.
+  @visibleForTesting
+  static int clampPlaylistIndex(int index, int length) {
+    if (length <= 0) return 0;
+    return index.clamp(0, length - 1);
+  }
+
+  /// Clamps an insert index into `[0, currentLength]`.
+  @visibleForTesting
+  static int clampInsertIndex(int index, int currentLength) {
+    final maxIndex = currentLength < 0 ? 0 : currentLength;
+    return index.clamp(0, maxIndex);
+  }
+
+  /// Computes the `(from, to)` move needed after appending an item to a
+  /// playlist whose length is now [newLength], or `null` if it is already at
+  /// [insertIndex].
+  @visibleForTesting
+  static ({int from, int to})? computeInsertMove({
+    required int insertIndex,
+    required int newLength,
+  }) {
+    if (newLength > 1 && insertIndex < newLength - 1) {
+      return (from: newLength - 1, to: insertIndex);
+    }
+    return null;
+  }
+
+  /// Clamps a half-open removal range `[startIndex, endIndex)` against [total].
+  @visibleForTesting
+  static ({int start, int count}) clampRemoveRange(
+    int startIndex,
+    int endIndex,
+    int total,
+  ) {
+    final safeTotal = total < 0 ? 0 : total;
+    final start = startIndex.clamp(0, safeTotal);
+    final end = endIndex.clamp(start, safeTotal);
+    return (start: start, count: end - start);
   }
 
   /// Converts an [AudioSourceMessage] into a [Media] for playback

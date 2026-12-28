@@ -38,12 +38,15 @@ add_definitions(-DUNICODE -D_UNICODE)
 add_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
 
 # Serialize PDB writes when MSVC compiles multiple sources in parallel.
-add_compile_options(/FS)
+if(MSVC)
+  add_compile_options(/FS)
+endif()
 
 # Media Kit's plugin calls add_custom_command(TARGET ...) without a
 # PRE_BUILD/POST_BUILD step. Keep the old behavior without a dev warning.
 if(POLICY CMP0175)
   cmake_policy(SET CMP0175 OLD)
+  set(CMAKE_POLICY_DEFAULT_CMP0175 OLD)
 endif()
 
 # Compilation settings that should be applied to most targets.
