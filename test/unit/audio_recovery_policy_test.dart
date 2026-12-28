@@ -76,4 +76,175 @@ void main() {
       expect(policy.schedule(freshSource)!.delay, const Duration(seconds: 1));
     });
   });
+
+  group('PlaybackStallDetector', () {
+    test('加载或缓冲态进度连续停滞达到阈值时触发一次解卡（含曲中停滞）', () {
+      final detector = PlaybackStallDetector(thresholdTicks: 4);
+      final source = Object();
+      const midPos = Duration(minutes: 1, seconds: 23);
+
+      expect(
+        detector.check(
+          playing: true,
+          stalledState: true,
+          source: source,
+          position: midPos,
+        ),
+        isFalse,
+      );
+      expect(
+        detector.check(
+          playing: true,
+          stalledState: true,
+          source: source,
+          position: midPos,
+        ),
+        isFalse,
+      );
+      expect(
+        detector.check(
+          playing: true,
+          stalledState: true,
+          source: source,
+          position: midPos,
+        ),
+        isFalse,
+      );
+      expect(
+        detector.check(
+          playing: true,
+          stalledState: true,
+          source: source,
+          position: midPos,
+        ),
+        isTrue,
+      );
+    });
+
+    test('克隆替换源继承已救过标记，断网不无限重载；进度推进后重新武装', () {
+      final detector = PlaybackStallDetector(thresholdTicks: 2);
+      final oldSource = Object();
+      final freshSource = Object();
+      const pos = Duration(seconds: 30);
+
+      detector.markRescued(oldSource, freshSource);
+      for (var i = 0; i < 4; i++) {
+        expect(
+          detector.check(
+            playing: true,
+            stalledState: true,
+            source: freshSource,
+            position: pos,
+          ),
+          isFalse,
+        );
+      }
+
+      // 播放恢复前进后清除已救过标记
+      expect(
+        detector.check(
+          playing: true,
+          stalledState: false,
+          source: freshSource,
+          position: const Duration(seconds: 35),
+        ),
+        isFalse,
+      );
+
+      // 数小时后再次卡住仍能触发解卡
+      expect(
+        detector.check(
+          playing: true,
+          stalledState: true,
+          source: freshSource,
+          position: const Duration(seconds: 35),
+        ),
+        isFalse,
+      );
+      expect(
+        detector.check(
+          playing: true,
+          stalledState: true,
+          source: freshSource,
+          position: const Duration(seconds: 35),
+        ),
+        isTrue,
+      );
+    });
+
+    test('暂停、切歌与正常播放不误触发，retainOnly 清理已移除源', () {
+      final detector = PlaybackStallDetector(thresholdTicks: 2);
+      final srcA = Object();
+      final srcB = Object();
+
+      expect(
+        detector.check(
+          playing: true,
+          stalledState: true,
+          source: srcA,
+          position: Duration.zero,
+        ),
+        isFalse,
+      );
+      // 暂停清零计数
+      expect(
+        detector.check(
+          playing: false,
+          stalledState: true,
+          source: srcA,
+          position: Duration.zero,
+        ),
+        isFalse,
+      );
+      expect(
+        detector.check(
+          playing: true,
+          stalledState: true,
+          source: srcA,
+          position: Duration.zero,
+        ),
+        isFalse,
+      );
+      // 切到新源重新计数
+      expect(
+        detector.check(
+          playing: true,
+          stalledState: true,
+          source: srcB,
+          position: Duration.zero,
+        ),
+        isFalse,
+      );
+      expect(
+        detector.check(
+          playing: true,
+          stalledState: true,
+          source: srcB,
+          position: Duration.zero,
+        ),
+        isTrue,
+      );
+
+      detector.markRescued(srcB);
+      detector.retainOnly((s) => !identical(s, srcB));
+      expect(
+        detector.check(
+          playing: true,
+          stalledState: true,
+          source: srcB,
+          position: Duration.zero,
+        ),
+        isFalse,
+      );
+      expect(
+        detector.check(
+          playing: true,
+          stalledState: true,
+          source: srcB,
+          position: Duration.zero,
+        ),
+        isTrue,
+      );
+    });
+  });
 }

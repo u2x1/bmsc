@@ -288,25 +288,24 @@ class _PlayingCardState extends State<PlayingCard> {
                                           : playing
                                               ? Icons.pause
                                               : Icons.play_arrow),
-                                      onPressed: isLoadingOrBuffering
-                                          ? null
-                                          : completed
-                                              // 与详情页一致：回到队列首曲重播
-                                              ? () {
-                                                  final idx = player
-                                                      .effectiveIndices
-                                                      .firstOrNull;
-                                                  if (idx != null) {
-                                                    player.seek(Duration.zero,
-                                                        index: idx);
-                                                  }
-                                                }
-                                              : playing
-                                                  ? player.pause
-                                                  : () async =>
-                                                      (await AudioService
-                                                              .instance)
-                                                          .play(),
+                                      onPressed: completed
+                                          // 与详情页一致：回到队列首曲重播
+                                          ? () {
+                                              final idx = player
+                                                  .effectiveIndices
+                                                  .firstOrNull;
+                                              if (idx != null) {
+                                                player.seek(Duration.zero,
+                                                    index: idx);
+                                              }
+                                            }
+                                          // loading/buffering 期间也保持可点击：卡在缓冲态时
+                                          // 用户仍可暂停或手动触发重载恢复（#33）
+                                          : playing
+                                              ? player.pause
+                                              : () async =>
+                                                  (await AudioService.instance)
+                                                      .play(),
                                     ),
                                   ),
                                   IconButton(

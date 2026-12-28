@@ -430,20 +430,28 @@ class LazyAudioSource extends StreamAudioSource {
       final service = await BilibiliService.instance;
       final audio = await service.getAudio(bvid, cid);
       final candidates = audio ?? <dynamic>[];
-      // 新解析结果的 baseUrl 优先，其次 backupUrl 列表；记录每个候选
-      // 对应的音质 id，重试落到其他音质流时同步更正 qualityId。
+      // 新解析结果按正规 CDN 优先、PCDN 后置排序；记录每个候选对应的音质
+      // id，重试落到其他音质流时同步更正 qualityId。
       final retryCandidates = <({Uri url, int id})>[
         for (final a in candidates)
-          if (a.baseUrl.isNotEmpty)
-            (url: Uri.parse(a.baseUrl), id: a.id as int),
-        for (final a in candidates)
-          ...?a.backupUrl?.map((u) => (url: Uri.parse(u), id: a.id as int)),
+          for (final u in orderCdnCandidates([
+            if (a.baseUrl.isNotEmpty) a.baseUrl as String,
+            ...?((a.backupUrl as List?)?.whereType<String>()),
+          ]))
+            (url: u, id: a.id as int),
       ];
       Uri? retried;
       for (final c in retryCandidates) {
         if (c.url == uri) continue;
-        httpRequest = await _getUrl(httpClient, c.url, headers: headers);
-        response = await httpRequest.close().timeout(responseHeaderTimeout);
+        try {
+          httpRequest = await _getUrl(httpClient, c.url, headers: headers);
+          response = await httpRequest.close().timeout(responseHeaderTimeout);
+        } on Object catch (e) {
+          if (e is! IOException && e is! TimeoutException) rethrow;
+          _logger
+              .warning('[$bvid:$cid] fetch retry: ${c.url.host} failed: $e');
+          continue;
+        }
         if (response.statusCode == 200 || response.statusCode == 206) {
           retried = c.url;
           uri = c.url;
@@ -453,16 +461,21 @@ class LazyAudioSource extends StreamAudioSource {
         await response.drain<void>();
       }
       if (retried == null && retryCandidates.isNotEmpty) {
-        // 所有候选取不到 200：最后一次响应留给下方统一报错
+        // 所有候选均未拿到 200/206：再尝试首个候选，异常或非 2xx 交给下方统一报错
         uri = retryCandidates.first.url;
-        httpRequest = await _getUrl(httpClient, uri, headers: headers);
-        response = await httpRequest.close().timeout(responseHeaderTimeout);
-        if (response.statusCode != 200 && response.statusCode != 206) {
-          await response.drain<void>();
+        try {
+          httpRequest = await _getUrl(httpClient, uri, headers: headers);
+          response = await httpRequest.close().timeout(responseHeaderTimeout);
+          if (response.statusCode != 200 && response.statusCode != 206) {
+            await response.drain<void>();
+          }
+        } catch (_) {
+          httpClient.close(force: true);
+          rethrow;
         }
       }
     }
-    if (response.statusCode != 200) {
+    if (response.statusCode != 200 && response.statusCode != 206) {
       httpClient.close();
       throw Exception('HTTP Status Error: ${response.statusCode}');
     }
@@ -725,6 +738,8 @@ class LazyAudioSource extends StreamAudioSource {
             contentType: mimeType,
             stream: rangeResponse,
           ));
+          // force=false：等 rangeResponse 读完后回收底层连接池，避免长时间播放泄漏 socket
+          rangeClient.close();
         }, onError: (dynamic e, StackTrace? stackTrace) {
           rangeClient.close(force: true);
           request.fail(e, stackTrace);

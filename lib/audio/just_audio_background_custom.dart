@@ -188,6 +188,7 @@ class _JustAudioBackgroundPlugin extends JustAudioPlatform {
   @override
   Future<DisposeAllPlayersResponse> disposeAllPlayers(
       DisposeAllPlayersRequest request) async {
+    _playerId = null;
     final player = _player;
     _player = null;
     await player?.release();
@@ -203,15 +204,17 @@ class _JustAudioPlayer extends AudioPlayerPlatform {
       StreamController<PlaybackEventMessage>.broadcast(sync: true);
   final playerDataController =
       StreamController<PlayerDataMessage>.broadcast(sync: true);
+  late final StreamSubscription<PlaybackEventMessage> _playbackEventSub;
+  late final StreamSubscription<bool> _playingEventSub;
 
   _JustAudioPlayer({required this.initRequest}) : super(initRequest.id) {
     eventController.onCancel = _playerAudioHandler.cancelStreamSubscriptions;
     _playerAudioHandler._initPlayer(initRequest);
     _audioHandler.inner = _playerAudioHandler;
-    _audioHandler.customEvent
+    _playbackEventSub = _audioHandler.customEvent
         .whereType<PlaybackEventMessage>()
         .listen(eventController.add);
-    _audioHandler.customEvent
+    _playingEventSub = _audioHandler.customEvent
         .whereType<_PlayingEvent>()
         .map((event) => event.playing)
         .distinct()
@@ -223,6 +226,8 @@ class _JustAudioPlayer extends AudioPlayerPlatform {
   PlaybackState get playbackState => _audioHandler.playbackState.nvalue!;
 
   Future<void> release() async {
+    await _playbackEventSub.cancel();
+    await _playingEventSub.cancel();
     await _audioHandler.stop();
   }
 
@@ -384,6 +389,10 @@ class _PlayerAudioHandler extends BaseAudioHandler
     with QueueHandler, SeekHandler {
   final _lock = Lock();
   var _playerCompleter = _ValueCompleter<AudioPlayerPlatform>();
+  InitRequest? _lastInitRequest;
+  bool _initializing = false;
+  Completer<void> _playerDisposed = Completer<void>();
+  static const Duration _playerRpcTimeout = Duration(seconds: 8);
   PlaybackEventMessage _justAudioEvent = PlaybackEventMessage(
     processingState: ProcessingStateMessage.idle,
     updateTime: DateTime.now(),
@@ -442,45 +451,107 @@ class _PlayerAudioHandler extends BaseAudioHandler
 
   Future<void> _initPlayer(InitRequest initRequest) =>
       _lock.synchronized(() async {
-        final player = await _platform.init(initRequest);
-        _playerCompleter.complete(player);
-        final playbackEventMessageStream = player.playbackEventMessageStream;
-        _trackInfoSubscription = playbackEventMessageStream
-            .map((event) {
-              index = event.currentIndex ?? _justAudioEvent.currentIndex;
-              _justAudioEvent = event;
-              customEvent.add(event);
-              _broadcastState();
-              return event;
-            })
-            .map((event) => TrackInfo(event.currentIndex, event.duration))
-            .distinct()
-            .debounceTime(const Duration(milliseconds: 100))
-            .map((track) {
-              // Platform may send us a null duration on dispose, which we should
-              // ignore.
-              final currentMediaItem = this.currentMediaItem;
-              if (currentMediaItem != null) {
-                if (track.duration == null &&
-                    currentMediaItem.duration != null) {
-                  return TrackInfo(track.index, currentMediaItem.duration);
+        _lastInitRequest = initRequest;
+        final previous = _playerCompleter.value;
+        if (previous != null) {
+          if (!_playerDisposed.isCompleted) _playerDisposed.complete();
+          await cancelStreamSubscriptions();
+          _playerCompleter = _ValueCompleter<AudioPlayerPlatform>();
+          await _platform.disposePlayer(DisposePlayerRequest(id: previous.id));
+        }
+        _playerDisposed = Completer<void>();
+        _initializing = true;
+        try {
+          final player = await _platform.init(initRequest);
+          _playerCompleter.complete(player);
+          final playbackEventMessageStream = player.playbackEventMessageStream;
+          _trackInfoSubscription = playbackEventMessageStream
+              .map((event) {
+                index = event.currentIndex ?? _justAudioEvent.currentIndex;
+                _justAudioEvent = event;
+                customEvent.add(event);
+                _broadcastState();
+                return event;
+              })
+              .map((event) => TrackInfo(event.currentIndex, event.duration))
+              .distinct()
+              .debounceTime(const Duration(milliseconds: 100))
+              .map((track) {
+                // Platform may send us a null duration on dispose, which we should
+                // ignore.
+                final currentMediaItem = this.currentMediaItem;
+                if (currentMediaItem != null) {
+                  if (track.duration == null &&
+                      currentMediaItem.duration != null) {
+                    return TrackInfo(track.index, currentMediaItem.duration);
+                  }
                 }
-              }
-              return track;
-            })
-            .distinct()
-            .listen((track) {
-              if (currentMediaItem != null && index != null) {
-                if (track.duration != currentMediaItem!.duration &&
-                    (index! < queue.nvalue!.length && track.duration != null)) {
-                  currentQueue[index!] =
-                      currentQueue[index!].copyWith(duration: track.duration);
-                  queue.add(currentQueue);
+                return track;
+              })
+              .distinct()
+              .listen((track) {
+                if (currentMediaItem != null && index != null) {
+                  if (track.duration != currentMediaItem!.duration &&
+                      (index! < queue.nvalue!.length &&
+                          track.duration != null)) {
+                    currentQueue[index!] = currentQueue[index!]
+                        .copyWith(duration: track.duration);
+                    queue.add(currentQueue);
+                  }
+                  _emitMediaItem(currentMediaItem!);
                 }
-                _emitMediaItem(currentMediaItem!);
-              }
-            }, onError: (Object e, [StackTrace? st]) {});
+              }, onError: (Object e, [StackTrace? st]) {});
+        } finally {
+          _initializing = false;
+        }
       });
+
+  Future<AudioPlayerPlatform?> _acquirePlayer(
+      {bool allowReinit = false}) async {
+    final existing = _playerCompleter.value;
+    if (existing != null) return existing;
+    if (_initializing) {
+      try {
+        return await _playerCompleter.future.timeout(_playerRpcTimeout);
+      } catch (_) {
+        return _playerCompleter.value;
+      }
+    }
+    if (allowReinit && _lastInitRequest != null) {
+      await _initPlayer(_lastInitRequest!);
+      return _playerCompleter.value;
+    }
+    return null;
+  }
+
+  /// 安全调用底层播放器：避免外部 stop() 置空 _playerCompleter 后永久挂死，
+  /// 或 ExoPlayer release() 丢弃队列变更回调导致 ConcatenatingAudioSource._lock
+  /// 永久死锁（#33）。
+  Future<T> _callPlayer<T>(
+    Future<T> Function(AudioPlayerPlatform player) call,
+    T fallback, {
+    Duration? timeout = _playerRpcTimeout,
+    bool allowReinit = false,
+  }) async {
+    final player = await _acquirePlayer(allowReinit: allowReinit);
+    if (player == null) return fallback;
+    final disposed = _playerDisposed;
+    final op = Future<T>.sync(() => call(player));
+    op.ignore();
+    try {
+      final raced = Future.any<T>([
+        op,
+        disposed.future.then((_) => fallback),
+      ]);
+      if (timeout != null) {
+        return await raced.timeout(timeout, onTimeout: () => fallback);
+      }
+      return await raced;
+    } catch (_) {
+      if (disposed.isCompleted) return fallback;
+      rethrow;
+    }
+  }
 
   Future<void> cancelStreamSubscriptions() async {
     final trackInfoSubscription = _trackInfoSubscription;
@@ -505,100 +576,130 @@ class _PlayerAudioHandler extends BaseAudioHandler
     _source = request.audioSourceMessage;
     _updateShuffleIndices();
     _updateQueue();
-    final response = await (await _player).load(LoadRequest(
-      audioSourceMessage: _source!,
-      initialPosition: request.initialPosition,
-      initialIndex: request.initialIndex,
-    ));
+    final response = await _callPlayer(
+      (player) => player.load(LoadRequest(
+        audioSourceMessage: _source!,
+        initialPosition: request.initialPosition,
+        initialIndex: request.initialIndex,
+      )),
+      LoadResponse(duration: null),
+      timeout: null,
+      allowReinit: true,
+    );
     return LoadResponse(duration: response.duration);
   }
 
-  Future<SetVolumeResponse> customSetVolume(SetVolumeRequest request) async =>
-      await (await _player).setVolume(request);
+  Future<SetVolumeResponse> customSetVolume(SetVolumeRequest request) =>
+      _callPlayer((p) => p.setVolume(request), SetVolumeResponse());
 
-  Future<SetSpeedResponse> customSetSpeed(SetSpeedRequest request) async =>
-      await (await _player).setSpeed(request);
+  Future<SetSpeedResponse> customSetSpeed(SetSpeedRequest request) =>
+      _callPlayer((p) => p.setSpeed(request), SetSpeedResponse());
 
-  Future<SetPitchResponse> customSetPitch(SetPitchRequest request) async =>
-      await (await _player).setPitch(request);
+  Future<SetPitchResponse> customSetPitch(SetPitchRequest request) =>
+      _callPlayer((p) => p.setPitch(request), SetPitchResponse());
 
   Future<SetSkipSilenceResponse> customSetSkipSilence(
-          SetSkipSilenceRequest request) async =>
-      await (await _player).setSkipSilence(request);
+          SetSkipSilenceRequest request) =>
+      _callPlayer((p) => p.setSkipSilence(request), SetSkipSilenceResponse());
 
-  Future<SeekResponse> customPlayerSeek(SeekRequest request) async =>
-      await (await _player).seek(request);
+  Future<SeekResponse> customPlayerSeek(SeekRequest request) =>
+      _callPlayer((p) => p.seek(request), SeekResponse());
 
   Future<SetShuffleOrderResponse> customSetShuffleOrder(
       SetShuffleOrderRequest request) async {
     _source = request.audioSourceMessage;
     _updateShuffleIndices();
     _broadcastStateIfActive();
-    return await (await _player).setShuffleOrder(SetShuffleOrderRequest(
-      audioSourceMessage: _source!,
-    ));
+    return _callPlayer(
+      (p) => p.setShuffleOrder(SetShuffleOrderRequest(
+        audioSourceMessage: _source!,
+      )),
+      SetShuffleOrderResponse(),
+    );
   }
 
   Future<SetWebCrossOriginResponse> customSetWebCrossOrigin(
-      SetWebCrossOriginRequest request) async {
-    return await (await _player).setWebCrossOrigin(request);
-  }
+          SetWebCrossOriginRequest request) =>
+      _callPlayer(
+          (p) => p.setWebCrossOrigin(request), SetWebCrossOriginResponse());
 
   Future<SetWebSinkIdResponse> customSetWebSinkId(
-      SetWebSinkIdRequest request) async {
-    return await (await _player).setWebSinkId(request);
-  }
+          SetWebSinkIdRequest request) =>
+      _callPlayer((p) => p.setWebSinkId(request), SetWebSinkIdResponse());
 
   Future<ConcatenatingInsertAllResponse> customConcatenatingInsertAll(
       ConcatenatingInsertAllRequest request) async {
-    final cat = _source!.findCat(request.id)!;
-    cat.children.insertAll(request.index, request.children);
-    cat.shuffleOrder
-        .replaceRange(0, cat.shuffleOrder.length, request.shuffleOrder);
-    _updateShuffleIndices();
-    _broadcastStateIfActive();
-    _updateQueue();
-    return await (await _player).concatenatingInsertAll(request);
+    final cat = _source?.findCat(request.id);
+    if (cat != null) {
+      cat.children.insertAll(request.index, request.children);
+      cat.shuffleOrder
+          .replaceRange(0, cat.shuffleOrder.length, request.shuffleOrder);
+      _updateShuffleIndices();
+      _broadcastStateIfActive();
+      _updateQueue();
+    }
+    return _callPlayer(
+      (p) => p.concatenatingInsertAll(request),
+      ConcatenatingInsertAllResponse(),
+    );
   }
 
   Future<ConcatenatingRemoveRangeResponse> customConcatenatingRemoveRange(
       ConcatenatingRemoveRangeRequest request) async {
-    final cat = _source!.findCat(request.id)!;
-    cat.children.removeRange(request.startIndex, request.endIndex);
-    cat.shuffleOrder
-        .replaceRange(0, cat.shuffleOrder.length, request.shuffleOrder);
-    _updateShuffleIndices();
-    _broadcastStateIfActive();
-    _updateQueue();
-    return await (await _player).concatenatingRemoveRange(request);
+    final cat = _source?.findCat(request.id);
+    if (cat != null) {
+      cat.children.removeRange(request.startIndex, request.endIndex);
+      cat.shuffleOrder
+          .replaceRange(0, cat.shuffleOrder.length, request.shuffleOrder);
+      _updateShuffleIndices();
+      _broadcastStateIfActive();
+      _updateQueue();
+    }
+    return _callPlayer(
+      (p) => p.concatenatingRemoveRange(request),
+      ConcatenatingRemoveRangeResponse(),
+    );
   }
 
   Future<ConcatenatingMoveResponse> customConcatenatingMove(
       ConcatenatingMoveRequest request) async {
-    final cat = _source!.findCat(request.id)!;
-    cat.children
-        .insert(request.newIndex, cat.children.removeAt(request.currentIndex));
-    cat.shuffleOrder
-        .replaceRange(0, cat.shuffleOrder.length, request.shuffleOrder);
-    _updateShuffleIndices();
-    _broadcastStateIfActive();
-    _updateQueue();
-    return await (await _player).concatenatingMove(request);
+    final cat = _source?.findCat(request.id);
+    if (cat != null) {
+      cat.children
+          .insert(request.newIndex, cat.children.removeAt(request.currentIndex));
+      cat.shuffleOrder
+          .replaceRange(0, cat.shuffleOrder.length, request.shuffleOrder);
+      _updateShuffleIndices();
+      _broadcastStateIfActive();
+      _updateQueue();
+    }
+    return _callPlayer(
+      (p) => p.concatenatingMove(request),
+      ConcatenatingMoveResponse(),
+    );
   }
 
   Future<SetAndroidAudioAttributesResponse> customSetAndroidAudioAttributes(
-          SetAndroidAudioAttributesRequest request) async =>
-      await (await _player).setAndroidAudioAttributes(request);
+          SetAndroidAudioAttributesRequest request) =>
+      _callPlayer(
+        (p) => p.setAndroidAudioAttributes(request),
+        SetAndroidAudioAttributesResponse(),
+      );
 
   Future<SetAutomaticallyWaitsToMinimizeStallingResponse>
       customSetAutomaticallyWaitsToMinimizeStalling(
-              SetAutomaticallyWaitsToMinimizeStallingRequest request) async =>
-          await (await _player)
-              .setAutomaticallyWaitsToMinimizeStalling(request);
+              SetAutomaticallyWaitsToMinimizeStallingRequest request) =>
+          _callPlayer(
+            (p) => p.setAutomaticallyWaitsToMinimizeStalling(request),
+            SetAutomaticallyWaitsToMinimizeStallingResponse(),
+          );
 
   Future<AndroidEqualizerBandSetGainResponse> customAndroidEqualizerBandSetGain(
-          AndroidEqualizerBandSetGainRequest request) async =>
-      await (await _player).androidEqualizerBandSetGain(request);
+          AndroidEqualizerBandSetGainRequest request) =>
+      _callPlayer(
+        (p) => p.androidEqualizerBandSetGain(request),
+        AndroidEqualizerBandSetGainResponse(),
+      );
 
   Future<AndroidEqualizerGetParametersResponse>
       customAndroidEqualizerGetParameters(
@@ -607,27 +708,42 @@ class _PlayerAudioHandler extends BaseAudioHandler
 
   Future<AndroidLoudnessEnhancerSetTargetGainResponse>
       customAndroidLoudnessEnhancerSetTargetGain(
-              AndroidLoudnessEnhancerSetTargetGainRequest request) async =>
-          await (await _player).androidLoudnessEnhancerSetTargetGain(request);
+              AndroidLoudnessEnhancerSetTargetGainRequest request) =>
+          _callPlayer(
+            (p) => p.androidLoudnessEnhancerSetTargetGain(request),
+            AndroidLoudnessEnhancerSetTargetGainResponse(),
+          );
 
   Future<AudioEffectSetEnabledResponse> customAudioEffectSetEnabled(
-          AudioEffectSetEnabledRequest request) async =>
-      await (await _player).audioEffectSetEnabled(request);
+          AudioEffectSetEnabledRequest request) =>
+      _callPlayer(
+        (p) => p.audioEffectSetEnabled(request),
+        AudioEffectSetEnabledResponse(),
+      );
 
   Future<SetAllowsExternalPlaybackResponse> customSetAllowsExternalPlayback(
-          SetAllowsExternalPlaybackRequest request) async =>
-      await (await _player).setAllowsExternalPlayback(request);
+          SetAllowsExternalPlaybackRequest request) =>
+      _callPlayer(
+        (p) => p.setAllowsExternalPlayback(request),
+        SetAllowsExternalPlaybackResponse(),
+      );
 
   Future<SetCanUseNetworkResourcesForLiveStreamingWhilePausedResponse>
       customSetCanUseNetworkResourcesForLiveStreamingWhilePaused(
               SetCanUseNetworkResourcesForLiveStreamingWhilePausedRequest
-                  request) async =>
-          await (await _player)
-              .setCanUseNetworkResourcesForLiveStreamingWhilePaused(request);
+                  request) =>
+          _callPlayer(
+            (p) =>
+                p.setCanUseNetworkResourcesForLiveStreamingWhilePaused(request),
+            SetCanUseNetworkResourcesForLiveStreamingWhilePausedResponse(),
+          );
 
   Future<SetPreferredPeakBitRateResponse> customSetPreferredPeakBitRate(
-          SetPreferredPeakBitRateRequest request) async =>
-      await (await _player).setPreferredPeakBitRate(request);
+          SetPreferredPeakBitRateRequest request) =>
+      _callPlayer(
+        (p) => p.setPreferredPeakBitRate(request),
+        SetPreferredPeakBitRateResponse(),
+      );
 
   void _updateQueue() {
     assert(sequence.every((source) => source.tag is MediaItem),
@@ -685,8 +801,10 @@ class _PlayerAudioHandler extends BaseAudioHandler
 
   @override
   Future<void> skipToQueueItem(int index) async {
-    await (await _player)
-        .seek(SeekRequest(position: Duration.zero, index: index));
+    await _callPlayer(
+      (p) => p.seek(SeekRequest(position: Duration.zero, index: index)),
+      SeekResponse(),
+    );
   }
 
   @override
@@ -717,10 +835,29 @@ class _PlayerAudioHandler extends BaseAudioHandler
       // 申请到焦点时注册）。已持有焦点时 setActive 立即返回 true
       if (!await (await AudioSession.instance).setActive(true)) return;
       if (_playing) return;
+      final needsReload = _playerCompleter.value == null && !_initializing;
+      final player = await _acquirePlayer(allowReinit: true);
+      if (player == null) return;
+      if (needsReload && _source != null) {
+        await _callPlayer(
+          (p) => p.load(LoadRequest(
+            audioSourceMessage: _source!,
+            initialPosition: currentPosition,
+            initialIndex: index,
+          )),
+          LoadResponse(duration: null),
+        );
+      }
+      if (_playing) return;
       _updatePosition();
       customEvent.add(_PlayingEvent(_playing = true));
       _broadcastState();
-      await (await _player).play(PlayRequest());
+      // play() 在暂停/停止/播完前不会完成，不能设短超时，但要在 dispose 时解除挂起
+      await _callPlayer(
+        (p) => p.play(PlayRequest()),
+        PlayResponse(),
+        timeout: null,
+      );
     }
   }
 
@@ -729,7 +866,7 @@ class _PlayerAudioHandler extends BaseAudioHandler
     _updatePosition();
     customEvent.add(_PlayingEvent(_playing = false));
     _broadcastState();
-    await (await _player).pause(PauseRequest());
+    await _callPlayer((p) => p.pause(PauseRequest()), PauseResponse());
   }
 
   void _updatePosition() {
@@ -740,13 +877,20 @@ class _PlayerAudioHandler extends BaseAudioHandler
   }
 
   @override
-  Future<void> seek(Duration position) async =>
-      await (await _player).seek(SeekRequest(position: position));
+  Future<void> seek(Duration position) async {
+    await _callPlayer(
+      (p) => p.seek(SeekRequest(position: position)),
+      SeekResponse(),
+    );
+  }
 
   @override
   Future<void> setSpeed(double speed) async {
     _speed = speed;
-    await (await _player).setSpeed(SetSpeedRequest(speed: speed));
+    await _callPlayer(
+      (p) => p.setSpeed(SetSpeedRequest(speed: speed)),
+      SetSpeedResponse(),
+    );
   }
 
   @override
@@ -766,9 +910,12 @@ class _PlayerAudioHandler extends BaseAudioHandler
   Future<void> setRepeatMode(AudioServiceRepeatMode repeatMode) async {
     _repeatMode = repeatMode;
     _broadcastStateIfActive();
-    (await _player).setLoopMode(SetLoopModeRequest(
-        loopMode: LoopModeMessage
-            .values[min(LoopModeMessage.values.length - 1, repeatMode.index)]));
+    await _callPlayer<SetLoopModeResponse>(
+      (p) => p.setLoopMode(SetLoopModeRequest(
+          loopMode: LoopModeMessage.values[
+              min(LoopModeMessage.values.length - 1, repeatMode.index)])),
+      SetLoopModeResponse(),
+    );
   }
 
   @override
@@ -776,23 +923,46 @@ class _PlayerAudioHandler extends BaseAudioHandler
     _shuffleMode = shuffleMode;
     _updateShuffleIndices();
     _broadcastStateIfActive();
-    (await _player).setShuffleMode(SetShuffleModeRequest(
-        shuffleMode: ShuffleModeMessage.values[
-            min(ShuffleModeMessage.values.length - 1, shuffleMode.index)]));
+    await _callPlayer<SetShuffleModeResponse>(
+      (p) => p.setShuffleMode(SetShuffleModeRequest(
+          shuffleMode: ShuffleModeMessage.values[
+              min(ShuffleModeMessage.values.length - 1, shuffleMode.index)])),
+      SetShuffleModeResponse(),
+    );
   }
 
   @override
   Future<void> stop() => _lock.synchronized(() async {
         final player = _playerCompleter.value;
-        if (player == null) return;
+        if (!_playerDisposed.isCompleted) {
+          _playerDisposed.complete();
+        }
+        if (player == null) {
+          if (_playing) {
+            _updatePosition();
+            customEvent.add(_PlayingEvent(_playing = false));
+          }
+          if (_justAudioEvent.processingState != ProcessingStateMessage.idle) {
+            _justAudioEvent = _justAudioEvent.copyWith(
+              processingState: ProcessingStateMessage.idle,
+            );
+            customEvent.add(_justAudioEvent);
+            _broadcastState();
+          }
+          return;
+        }
         _updatePosition();
         customEvent.add(_PlayingEvent(_playing = false));
         _broadcastState();
+        await cancelStreamSubscriptions();
         _playerCompleter = _ValueCompleter<AudioPlayerPlatform>();
         await _platform.disposePlayer(DisposePlayerRequest(id: player.id));
         _justAudioEvent = _justAudioEvent.copyWith(
           processingState: ProcessingStateMessage.idle,
         );
+        // 同步通知 just_audio 进入 idle：若 stop() 来自系统/通知栏滑掉，
+        // just_audio 得以失活为 _IdleAudioPlayer，避免滞留在已销毁播放器上死锁（#33）。
+        customEvent.add(_justAudioEvent);
         _broadcastState();
       });
 
@@ -821,7 +991,10 @@ class _PlayerAudioHandler extends BaseAudioHandler
       newPosition = duration;
     }
     // Perform the jump via a seek.
-    await (await _player).seek(SeekRequest(position: newPosition));
+    await _callPlayer(
+      (p) => p.seek(SeekRequest(position: newPosition)),
+      SeekResponse(),
+    );
   }
 
   /// Begins or stops a continuous seek in [direction]. After it begins it will

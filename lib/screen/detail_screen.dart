@@ -915,22 +915,15 @@ class _DetailScreenState extends State<DetailScreen>
       BuildContext context, bool isSmallScreen) {
     final processingState = playerState?.processingState;
     final iconSize = isSmallScreen ? 34.0 : 40.0;
+    final isLoadingOrBuffering = processingState == ProcessingState.loading ||
+        processingState == ProcessingState.buffering;
 
-    if (processingState == ProcessingState.loading ||
-        processingState == ProcessingState.buffering) {
+    if (player.playing != true) {
       return IconButton(
         icon: Icon(
           Icons.play_arrow,
           size: iconSize,
-          color: Theme.of(context).disabledColor,
-        ),
-        onPressed: null,
-      );
-    } else if (player.playing != true) {
-      return IconButton(
-        icon: Icon(
-          Icons.play_arrow,
-          size: iconSize,
+          color: isLoadingOrBuffering ? Theme.of(context).disabledColor : null,
         ),
         onPressed: _audioService!.play,
       );
@@ -939,6 +932,7 @@ class _DetailScreenState extends State<DetailScreen>
         icon: Icon(
           Icons.pause,
           size: iconSize,
+          color: isLoadingOrBuffering ? Theme.of(context).disabledColor : null,
         ),
         onPressed: player.pause,
       );

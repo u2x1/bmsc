@@ -260,6 +260,16 @@ class AudioService {
     }
   }
 
+  /// 带超时的 pause：防止底层播放器正在释放/异常时阻塞切歌入口与互斥锁（#33）。
+  Future<void> _safePause(
+      {Duration timeout = const Duration(seconds: 2)}) async {
+    try {
+      await player.pause().timeout(timeout);
+    } catch (e) {
+      _logger.warning('player.pause failed/timeout: $e');
+    }
+  }
+
   /// 发起播放而不等待其 Future：just_audio 的 `player.play()` 在暂停、
   /// 停止或播完前不会完成，绝不能在互斥锁内 await（#28）。
   void _startPlayback() {
@@ -274,6 +284,13 @@ class AudioService {
   int _playGeneration = 0;
   bool _isStalePlay(int gen) => gen != _playGeneration;
   final _sourceRecoveryPolicy = AudioRecoveryPolicy();
+  final _androidStallDetector = PlaybackStallDetector();
+
+  /// 最近一次非错误态的播放意图：just_audio_background_custom 收到错误事件
+  /// 会同步把 player.playing 置 false，导致自动恢复读不到错误前的播放态并
+  /// 静默停在暂停状态（#33）。
+  bool _wasPlayingBeforeError = false;
+  LazyAudioSource? _lastErrorSource;
   Timer? _sourceRecoveryResetTimer;
   double? _volumeBeforeDuck;
   double? _userVolumeBeforeFade;
@@ -474,7 +491,7 @@ class AudioService {
 
       final position = player.position;
       final wasPlaying = player.playing;
-      await player.pause();
+      await _safePause();
 
       // 取消旧源进行中的下载并清理 .part：否则旧下载与新源的下载写同一
       // .part 路径，内容互相污染（换名/元数据也会错乱）。
@@ -646,7 +663,7 @@ class AudioService {
               _playInterrupted = false;
               break;
             case AudioInterruptionType.pause:
-              if (_playInterrupted) player.play();
+              if (_playInterrupted) unawaited(play());
               _playInterrupted = false;
               break;
             case AudioInterruptionType.unknown:
@@ -690,7 +707,9 @@ class AudioService {
           (error.index != null && error.index != index)) {
         return;
       }
-      _scheduleSourceRecovery(index, source);
+      _lastErrorSource = source;
+      final shouldResume = player.playing || _wasPlayingBeforeError;
+      _scheduleSourceRecovery(index, source, forcePlay: shouldResume);
     });
 
     Rx.combineLatest2(player.loopModeStream, player.shuffleModeEnabledStream,
@@ -767,6 +786,14 @@ class AudioService {
     });
 
     player.playerStateStream.listen((state) async {
+      if (state.playing) {
+        _wasPlayingBeforeError = true;
+        if (state.processingState == ProcessingState.ready) {
+          _lastErrorSource = null;
+        }
+      } else if (player.playbackEvent.errorCode == null) {
+        _wasPlayingBeforeError = false;
+      }
       final enableHistoryReport =
           await SharedPreferencesService.getHistoryReported();
       if (state.playing) {
@@ -834,6 +861,43 @@ class AudioService {
             // 「已救过」标记在施救真正开始后才打（见函数内），
             // 提前打标会让早退的源从此被看门狗永久解除武装
             _unwedgeCurrentSourceIOS(idx, source);
+          }
+        }
+      });
+    }
+
+    // Android 缓冲/加载停滞看门狗：息屏长播后偶发 ExoPlayer 或本地代理
+    // 静默卡在 loading/buffering 且不再触发 onPlayerError（#33）。连续 20s
+    // 进度无推进时重载当前源并恢复播放；进度恢复后重新武装。
+    if (Platform.isAndroid) {
+      Timer.periodic(const Duration(seconds: 5), (_) {
+        final seq = playlist.sequence;
+        _androidStallDetector
+            .retainOnly((s) => seq.any((e) => identical(e, s)));
+        final source = player.sequenceState.currentSource;
+        final extras = source?.tag?.extras;
+        final isWatchableLazy = source is LazyAudioSource &&
+            !source.isLocal &&
+            extras != null &&
+            extras['dummy'] != true &&
+            !_sourceRecoveryPolicy.isPending(source);
+        final stalledState =
+            player.processingState == ProcessingState.loading ||
+                player.processingState == ProcessingState.buffering;
+        final shouldRescue = _androidStallDetector.check(
+          playing: player.playing,
+          stalledState: stalledState,
+          source: isWatchableLazy ? source : null,
+          position: player.position,
+        );
+        if (shouldRescue && source is LazyAudioSource) {
+          final idx = player.currentIndex;
+          if (idx != null) {
+            _logger.warning(
+                'android watchdog: stuck in ${player.processingState} '
+                'at ${player.position} for 20s, reloading index=$idx');
+            unawaited(_reloadCurrentSource(idx, source,
+                watchdog: true, forcePlay: true));
           }
         }
       });
@@ -980,7 +1044,10 @@ class AudioService {
       }
       // 克隆体继承「已救过」标记：慢网络下若克隆体仍无进展，不再反复
       // 重载；一旦有播放进展，标记会被看门狗清除并重新武装。
-      if (watchdog) _watchdogUnwedgedSources.add(fresh);
+      if (watchdog) {
+        _watchdogUnwedgedSources.add(fresh);
+        _androidStallDetector.markRescued(source, fresh);
+      }
       if (recoveryTask != null) {
         _sourceRecoveryPolicy.inheritAttempt(source, fresh);
       }
@@ -1018,8 +1085,12 @@ class AudioService {
           });
           final newIdx = _indexOfInPlaylist(fresh);
           if (newIdx != null) {
-            await _seekToIndex(newIdx, position: position);
+            await _seekToIndex(newIdx,
+                position: position, forceReload: watchdog);
             reloaded = true;
+            if (identical(_lastErrorSource, source)) {
+              _lastErrorSource = null;
+            }
           } else {
             _logger.warning('$operation: fresh source vanished from playlist');
           }
@@ -1058,22 +1129,31 @@ class AudioService {
     });
   }
 
-  /// 播放按钮在自动恢复次数耗尽或处于报错 idle 态时走换源重载，而不是对
-  /// 失败的 MediaSource 裸调 play（原生端不会因此重建资源）。
+  /// 播放按钮在自动恢复次数耗尽、处于报错态或卡在加载/缓冲态时走换源重载，
+  /// 而不是对失败/卡死的 MediaSource 裸调 play（原生端不会因此重建资源）。
   Future<void> play() async {
+    _wasPlayingBeforeError = true;
     final index = player.currentIndex;
     final source = player.sequenceState.currentSource;
+    if (source != null && source.tag?.extras?['dummy'] == true) {
+      unawaited(_resolveDummySource(source));
+    }
     if (source is LazyAudioSource && _sourceRecoveryPolicy.isPending(source)) {
       return;
     }
+    final isErroredOrStuck =
+        (player.processingState == ProcessingState.idle &&
+                (player.playbackEvent.errorCode != null ||
+                    identical(_lastErrorSource, source))) ||
+            player.processingState == ProcessingState.loading ||
+            player.processingState == ProcessingState.buffering;
     final needsReload = Platform.isAndroid &&
         index != null &&
         source is LazyAudioSource &&
         !source.isLocal &&
         (_sourceRecoveryPolicy.attemptsFor(source) >=
                 AudioRecoveryPolicy.maxAttempts ||
-            (player.processingState == ProcessingState.idle &&
-                player.playbackEvent.errorCode != null));
+            isErroredOrStuck);
     if (needsReload) {
       _sourceRecoveryPolicy.reset(source);
       _scheduleSourceRecovery(index, source, immediate: true, forcePlay: true);
@@ -1562,7 +1642,7 @@ class AudioService {
       // 手动重试或切歌。
       if (identical(player.sequenceState.currentSource, dummy) &&
           player.playing) {
-        await player.pause();
+        await _safePause();
       }
       return;
     }
@@ -1762,7 +1842,7 @@ class AudioService {
   Future<void> playByBvid(String bvid, {int? preferCid}) async {
     _logger.info('Playing by BVID: $bvid (preferCid: $preferCid)');
     final gen = ++_playGeneration;
-    await player.pause();
+    await _safePause();
     List<IndexedAudioSource>? srcs;
     try {
       srcs = await (await BilibiliService.instance).getAudios(bvid);
@@ -1847,10 +1927,15 @@ class AudioService {
   /// idle 态改为带 initialIndex 重新挂载并加载（dummy 为本地静音源，
   /// 加载很快），此后即为正常的激活态。
   Future<void> _seekToIndex(int index,
-      {Duration position = Duration.zero}) async {
-    if (player.processingState != ProcessingState.idle) {
-      await _safeSeek(position, index: index, context: '_seekToIndex');
-      return;
+      {Duration position = Duration.zero, bool forceReload = false}) async {
+    if (!forceReload &&
+        player.processingState != ProcessingState.idle &&
+        player.processingState != ProcessingState.loading) {
+      if (await _safeSeek(position, index: index, context: '_seekToIndex')) {
+        return;
+      }
+      _logger.warning(
+          '_seekToIndex: seek failed/timeout, reloading playlist at index=$index');
     }
     try {
       await player
@@ -1890,7 +1975,7 @@ class AudioService {
     // 补拉仍失败：退回首曲（playLocalTracks 同款钳制）
     if (index < 0) index = 0;
     if (_isStalePlay(gen)) return;
-    await player.pause();
+    await _safePause();
     // 等在途的解析/换源/预解析变更完成再换队列：原实现直接覆写
     // _hijacking 旗标，与在途变更并发执行 clear/addAll 会互相改坏队列
     if (!await _waitMutationFree() || _isStalePlay(gen)) return;
@@ -1935,7 +2020,7 @@ class AudioService {
 
   Future<void> playLocalAudio(String bvid, int cid) async {
     final gen = ++_playGeneration;
-    await player.pause();
+    await _safePause();
     final cachedSource = await DatabaseManager.getLocalAudio(bvid, cid);
     if (cachedSource == null || _isStalePlay(gen)) {
       return;
@@ -1982,7 +2067,7 @@ class AudioService {
         'Playing ${tracks.length} local tracks from index $index (shuffle=$shuffle)');
     final srcs = tracks.map(LocalMusicService.buildSource).toList();
     final gen = ++_playGeneration;
-    await player.pause();
+    await _safePause();
     if (!await _waitMutationFree() || _isStalePlay(gen)) return;
     _hijacking = true;
     _setLockOwner('playLocalTracks');
