@@ -59,8 +59,9 @@ class DatabaseManager {
   }
 
   static Future<Database> initDB() async {
-    // Initialize FFI for Linux
-    if (Platform.isLinux) {
+    // Initialize FFI on Linux and Windows (sqflite plugin only supports mobile
+    // and macOS).
+    if (Platform.isLinux || Platform.isWindows) {
       sqfliteFfiInit();
       databaseFactory = databaseFactoryFfi;
     }

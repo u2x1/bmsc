@@ -467,7 +467,7 @@ class LazyAudioSource extends StreamAudioSource {
       throw Exception('HTTP Status Error: ${response.statusCode}');
     }
     (await _partialCacheFile).createSync(recursive: true);
-    // TODO: Should close sink after done, but it throws an error.
+    // _sink 由 onDone / failDownload / cancelDownload 负责关闭
     // ignore: close_sinks
     final sink = _sink = (await _partialCacheFile).openWrite();
     final sourceLength =
@@ -664,12 +664,11 @@ class LazyAudioSource extends StreamAudioSource {
         }
         // 未下载到的部分不再缓冲在内存（原 ReplaySubject 会把整段数据
         // 留在内存直到音频源销毁：每首播过的歌常驻一个文件大小，每次
-        // 拖动再叠加一份，数小时的合集视频可达数百 MB 被系统杀进程）
-        final responseStream =
-            effectiveEnd != null && effectiveEnd <= _progress
-                ? getEffectiveCacheFile().openRead(effectiveStart, effectiveEnd)
-                : _followDownload(
-                    tail, getEffectiveCacheFile, effectiveStart, effectiveEnd);
+        // 拖动再叠加一份，数小时的合集视频可达数百 MB 被系统杀进程）；
+        // 下载期间统一走 _followDownload（按块开关句柄），避免 openRead
+        // 长期持有 .part 句柄导致 Windows 改名失败（sharing violation）。
+        final responseStream = _followDownload(
+            tail, getEffectiveCacheFile, effectiveStart, effectiveEnd);
         if (_serveAsLiveStream) {
           request.complete(StreamAudioResponse(
             rangeRequestsSupported: false,
@@ -798,17 +797,54 @@ class LazyAudioSource extends StreamAudioSource {
       if (sourceLength == null) {
         updateProgress(100);
       }
+      // Close the write handle before renaming: Windows refuses to rename a
+      // file while the IOSink is still open (errno 32 / sharing violation).
+      final sinkToClose = _sink;
+      _sink = null;
+      if (sinkToClose != null) {
+        try {
+          await sinkToClose.flush();
+          await sinkToClose.close();
+        } catch (e) {
+          _logger.warning('[$bvid:$cid] close partial cache sink failed: $e');
+        }
+      }
+      if (failed || !_downloading) {
+        // cancelDownload() 可能在关流窗口内运行；若当时句柄未释放导致
+        // Windows 删 .part 失败，且尚无新下载接管该路径，这里顺手补删。
+        if (!_inflightDownloads.containsKey(_downloadKey)) {
+          try {
+            final part = await _partialCacheFile;
+            if (part.existsSync()) await part.delete();
+          } catch (_) {}
+        }
+        return;
+      }
       // 防御式改名：.part 可能已被并发清理（取消/其他实例）。主文件已
       // 存在视为成功（同路径在途下载已完成并改名）；两者都不存在则
       // 下载产物丢失，按失败收尾（不落库、以错误完成 completer）。
       try {
         final part = await _partialCacheFile;
         if (part.existsSync()) {
-          part.renameSync(localFile.path);
+          // Windows: a transient reader handle may still hold .part for a few
+          // milliseconds; retry briefly before giving up.
+          for (var attempt = 0;; attempt++) {
+            if (failed || !_downloading) return;
+            try {
+              part.renameSync(localFile.path);
+              break;
+            } on FileSystemException {
+              if (attempt >= 10 || !part.existsSync()) {
+                rethrow;
+              }
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+            }
+          }
         }
       } catch (e) {
         _logger.warning('[$bvid:$cid] rename partial cache failed: $e');
       }
+      if (failed || !_downloading) return;
       if (!localFile.existsSync()) {
         _logger.severe('[$bvid:$cid] download artifact missing after done');
         tail.fail(StateError('download artifact missing'), StackTrace.current);
