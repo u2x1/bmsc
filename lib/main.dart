@@ -82,7 +82,14 @@ Future<void> main() async {
       if (!kDebugMode) _setupErrorHandlers();
       runApp(const MyApp());
     },
-    (error, stack) => _logger.severe('zone error', error, stack),
+    (error, stack) {
+      try {
+        _logger.severe('zone error', error, stack);
+      } catch (logError) {
+        // Never let a logging failure turn into a second uncaught error.
+        Zone.root.print('zone error: $error\n$stack\n(logger error: $logError)');
+      }
+    },
     zoneSpecification: ZoneSpecification(
       print: (self, parent, zone, line) {
         parent.print(zone, line);

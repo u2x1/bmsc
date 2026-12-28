@@ -58,6 +58,11 @@ dependencies:
   flutter_sticky_header: ^0.8.0
   audio_metadata_reader: ^1.8.0
   record: ^7.1.1
+dependency_overrides:
+  # 本地修复 Windows/Linux 播放列表处理（嵌套 ConcatenatingAudioSource 展平、
+  # insertAll 目标索引、removeRange 越界）以及桌面播放兼容性。
+  just_audio_media_kit:
+    path: packages/just_audio_media_kit
 flutter_launcher_icons:
   android: "launcher_icon"
   image_path: "assets/icon.png"

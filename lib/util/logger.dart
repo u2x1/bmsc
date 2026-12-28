@@ -1,6 +1,8 @@
-import 'package:logging/logging.dart';
-import 'package:flutter/foundation.dart';
 import 'dart:async';
+import 'dart:collection';
+
+import 'package:flutter/foundation.dart';
+import 'package:logging/logging.dart';
 
 import '../service/shared_preferences_service.dart';
 
@@ -15,6 +17,8 @@ class LoggerUtils {
   static const int _maxLogs = 6000;
   static const int _trimBatch = 1000;
   static final _logStream = StreamController<LogRecord>.broadcast();
+  static final Queue<LogRecord> _pendingStreamRecords = Queue<LogRecord>();
+  static bool _isDrainingStreamRecords = false;
   static bool _isLoggingEnabled = kDebugMode;
 
   static Future<void> init() async {
@@ -35,20 +39,50 @@ class LoggerUtils {
       if (!_isLoggingEnabled) return;
       _logs.add(record);
       if (_logs.length > _maxLogs) _logs.removeRange(0, _trimBatch);
-      _logStream.add(record);
+      _enqueueStreamRecord(record);
 
       if (!kDebugMode) {
         return;
       }
-      debugPrint(
-          '${record.level.name}: ${record.time}: ${record.loggerName}: ${record.message}');
-      if (record.error != null) {
-        debugPrint('Error: ${record.error}');
-      }
-      if (record.stackTrace != null) {
-        debugPrint('Stack trace:\n${record.stackTrace}');
-      }
+      // Logger.root's controller is synchronous, and main()'s zone hook turns
+      // print() into another log call. Print from the root zone so the hook
+      // doesn't capture our own console output and re-enter Logger.root.
+      Zone.root.run(() {
+        debugPrint(
+            '${record.level.name}: ${record.time}: ${record.loggerName}: ${record.message}');
+        if (record.error != null) {
+          debugPrint('Error: ${record.error}');
+        }
+        if (record.stackTrace != null) {
+          debugPrint('Stack trace:\n${record.stackTrace}');
+        }
+      });
     });
+  }
+
+  /// Broadcast after the current log call completes. Adding directly inside
+  /// the synchronous root listener can throw if a stream listener logs while
+  /// _logStream is still firing.
+  static void _enqueueStreamRecord(LogRecord record) {
+    _pendingStreamRecords.add(record);
+    if (_isDrainingStreamRecords) return;
+    scheduleMicrotask(_drainStreamRecords);
+  }
+
+  static void _drainStreamRecords() {
+    if (_isDrainingStreamRecords) return;
+    _isDrainingStreamRecords = true;
+    try {
+      while (_pendingStreamRecords.isNotEmpty) {
+        if (_logStream.isClosed) {
+          _pendingStreamRecords.clear();
+          break;
+        }
+        _logStream.add(_pendingStreamRecords.removeFirst());
+      }
+    } finally {
+      _isDrainingStreamRecords = false;
+    }
   }
 
   static Logger getLogger(String module) {

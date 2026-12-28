@@ -798,13 +798,37 @@ class LazyAudioSource extends StreamAudioSource {
       if (sourceLength == null) {
         updateProgress(100);
       }
+      // Close the write handle before renaming: Windows refuses to rename a
+      // file while the IOSink is still open (errno 32 / sharing violation).
+      final sinkToClose = _sink;
+      _sink = null;
+      if (sinkToClose != null) {
+        try {
+          await sinkToClose.flush();
+          await sinkToClose.close();
+        } catch (e) {
+          _logger.warning('[$bvid:$cid] close partial cache sink failed: $e');
+        }
+      }
       // 防御式改名：.part 可能已被并发清理（取消/其他实例）。主文件已
       // 存在视为成功（同路径在途下载已完成并改名）；两者都不存在则
       // 下载产物丢失，按失败收尾（不落库、以错误完成 completer）。
       try {
         final part = await _partialCacheFile;
         if (part.existsSync()) {
-          part.renameSync(localFile.path);
+          // Windows: a transient reader handle may still hold .part for a few
+          // milliseconds; retry briefly before giving up.
+          for (var attempt = 0;; attempt++) {
+            try {
+              part.renameSync(localFile.path);
+              break;
+            } on FileSystemException {
+              if (attempt >= 10 || !part.existsSync()) {
+                rethrow;
+              }
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+            }
+          }
         }
       } catch (e) {
         _logger.warning('[$bvid:$cid] rename partial cache failed: $e');

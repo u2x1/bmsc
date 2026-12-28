@@ -181,21 +181,27 @@ class AudioService {
   );
   final player = AudioPlayer(
     handleInterruptions: false,
-    audioLoadConfiguration: AudioLoadConfiguration(
-      darwinLoadControl: DarwinLoadControl(
-        // localhost 代理带宽被 AVPlayer 估计为近乎无限，默认策略会尝试缓冲
-        // 整个文件才开播（LazyAudioSource 无法边下边播）。限制前向缓冲为
-        // 3 秒，playbackLikelyToMinimizeStalling 提前满足，缓冲约 3 秒即开播；
-        // 同时关闭自动等待避免多曲队列预加载互相阻塞。音频码率低
-        // （192K 时 3s ≈ 72KB），本地代理 + CDN 补缓冲很快，欠载风险小。
-        automaticallyWaitsToMinimizeStalling: false,
-        preferredForwardBufferDuration: const Duration(seconds: 3),
-        // 注：preferredPeakBitRate 对 localhost 渐进式 MP4 无效——真机日志
-        // 实测 AVPlayer 仍吞完整资源才开播（76MB 等了 12s 全量下载）。
-        // 长文件开播加速由 LazyAudioSource.advertisedLengthCapBytes 的
-        // 截断宣告实现。
-      ),
-    ),
+    // darwinLoadControl is forwarded by just_audio as a
+    // setAutomaticallyWaitsToMinimizeStalling() platform call. The desktop
+    // just_audio_media_kit implementation does not implement it and throws
+    // UnimplementedError, so only pass it on Apple platforms.
+    audioLoadConfiguration: (Platform.isIOS || Platform.isMacOS)
+        ? AudioLoadConfiguration(
+            darwinLoadControl: DarwinLoadControl(
+              // localhost 代理带宽被 AVPlayer 估计为近乎无限，默认策略会尝试缓冲
+              // 整个文件才开播（LazyAudioSource 无法边下边播）。限制前向缓冲为
+              // 3 秒，playbackLikelyToMinimizeStalling 提前满足，缓冲约 3 秒即开播；
+              // 同时关闭自动等待避免多曲队列预加载互相阻塞。音频码率低
+              // （192K 时 3s ≈ 72KB），本地代理 + CDN 补缓冲很快，欠载风险小。
+              automaticallyWaitsToMinimizeStalling: false,
+              preferredForwardBufferDuration: const Duration(seconds: 3),
+              // 注：preferredPeakBitRate 对 localhost 渐进式 MP4 无效——真机日志
+              // 实测 AVPlayer 仍吞完整资源才开播（76MB 等了 12s 全量下载）。
+              // 长文件开播加速由 LazyAudioSource.advertisedLengthCapBytes 的
+              // 截断宣告实现。
+            ),
+          )
+        : null,
   );
   late AudioSession session;
   Timer? _historyReportTimer;
